@@ -148,7 +148,7 @@
   <header>
     <div class="brand">⚡ JustFun Master Admin Panel (Real-Time API)</div>
     <div class="auth-bar">
-      <input type="text" id="adminServerUrl" placeholder="Backend Server URL" value="https://just-fun-voice.onrender.com" style="min-width:240px;" />
+      <input type="text" id="adminServerUrl" placeholder="Backend Server URL" value="https://just-fun-voice-qecg.onrender.com" style="min-width:240px;" />
       <input type="password" id="adminKey" placeholder="Admin Secret Key" value="justfun-admin-2026" />
       <button onclick="loadAll()">🔄 Sync Live State</button>
     </div>
@@ -195,7 +195,10 @@
         </div>
 
         <div class="card">
-          <h3>👥 All Users (Real-Time)</h3>
+          <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:10px;">
+            <h3 style="margin:0;">👥 All Users (Real-Time)</h3>
+            <input id="userSearchInput" placeholder="🔍 Search by 8-Digit ID or Nickname..." oninput="renderUsersTable()" style="max-width:300px; margin:0;" />
+          </div>
           <div style="overflow-x:auto;">
             <table>
               <thead>
@@ -218,13 +221,50 @@
       <!-- 2. WALLET & PACKS -->
       <section class="panel" id="panel-wallet">
         <div class="card">
-          <h3>💰 Add / Deduct User Coins & Diamonds (Live Sync)</h3>
+          <h3>💰 Add / Deduct / Set User Coins &amp; Diamonds (Live Real-Time Sync)</h3>
+          <div style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:12px;">
+            <button type="button" id="walModeAdd" onclick="setWalletMode('ADD')" style="background:#19cc9d; color:#062119;">➕ Add Coins (Badhao)</button>
+            <button type="button" id="walModeDeduct" class="secondary" onclick="setWalletMode('DEDUCT')">➖ Deduct Coins (Kam Karo)</button>
+            <button type="button" id="walModeSet" class="secondary" onclick="setWalletMode('SET')">🎯 Set Exact Coins</button>
+          </div>
           <div class="form-grid">
-            <input id="walUserId" placeholder="8-Digit User ID" />
-            <input id="walCoinsDelta" type="number" placeholder="Coins (+Add or -Deduct)" value="100000" />
-            <input id="walDiamondsDelta" type="number" placeholder="Diamonds (+Add or -Deduct)" value="0" />
+            <input id="walUserId" placeholder="8-Digit User ID (e.g. 12345678)" oninput="onWalletInputChanged()" />
+            <input id="walCoinsAmount" type="number" min="0" placeholder="Coins Amount (e.g. 50000)" value="100000" oninput="updateWalletPreview()" />
+            <input id="walDiamondsDelta" type="number" placeholder="Diamonds (+Add / -Deduct, optional)" value="0" oninput="updateWalletPreview()" />
             <input id="walNote" placeholder="Reason / Title" value="Admin Wallet Adjustment" />
-            <button onclick="adjustWallet()">⚡ Apply to Wallet</button>
+          </div>
+          <div style="display:flex; gap:6px; flex-wrap:wrap; margin-bottom:12px; align-items:center;">
+            <span style="font-size:12px; color:var(--muted);">Quick Amount:</span>
+            <button type="button" class="secondary" style="padding:5px 10px; font-size:12px;" onclick="setQuickCoinAmount(1000)">1K</button>
+            <button type="button" class="secondary" style="padding:5px 10px; font-size:12px;" onclick="setQuickCoinAmount(5000)">5K</button>
+            <button type="button" class="secondary" style="padding:5px 10px; font-size:12px;" onclick="setQuickCoinAmount(10000)">10K</button>
+            <button type="button" class="secondary" style="padding:5px 10px; font-size:12px;" onclick="setQuickCoinAmount(50000)">50K</button>
+            <button type="button" class="secondary" style="padding:5px 10px; font-size:12px;" onclick="setQuickCoinAmount(100000)">1L</button>
+            <button type="button" class="secondary" style="padding:5px 10px; font-size:12px;" onclick="setQuickCoinAmount(500000)">5L</button>
+            <button type="button" class="secondary" style="padding:5px 10px; font-size:12px;" onclick="setQuickCoinAmount(1000000)">10L</button>
+            <button type="button" class="secondary" style="padding:5px 10px; font-size:12px;" onclick="setQuickCoinAmount(0)">0</button>
+          </div>
+          <div id="walLivePreview" style="background:rgba(255,255,255,0.04); border:1px solid var(--border); border-radius:10px; padding:10px 12px; font-size:13px; color:var(--muted); margin-bottom:12px;">
+            Enter an 8-Digit User ID above (ya All Users tab me ➕ / ➖ Coins click karein) to see live current balance &amp; preview.
+          </div>
+          <button id="walApplyBtn" onclick="adjustWallet()">➕ Add 100,000 Coins</button>
+        </div>
+
+        <div class="card">
+          <h3>📜 Recent Admin Coin Adjustments</h3>
+          <div style="overflow-x:auto;">
+            <table>
+              <thead>
+                <tr>
+                  <th>Time</th>
+                  <th>User</th>
+                  <th>Action</th>
+                  <th>Before → After</th>
+                  <th>Reason</th>
+                </tr>
+              </thead>
+              <tbody id="walletAuditTableBody"></tbody>
+            </table>
           </div>
         </div>
 
@@ -444,7 +484,7 @@
 
             <div style="padding:12px; background:rgba(0,0,0,0.22); border:1px dashed var(--border); border-radius:10px;">
               <label class="stat-label">2. Optional Animation Effect (MP4 / GIF / WebP for Entry Effect / Frame)</label>
-              <input type="file" id="stAnimFile" accept="video/mp4,video/webm,image/gif,image/webp,.mp4,.gif,.webp" style="display:none" onchange="onStoreAnimFileSelected(this)" />
+              <input type="file" id="stAnimFile" accept="video/*,image/gif,image/webp,.mp4,.webm,.mov,.mkv,.m4v,.gif,.webp" style="display:none" onchange="onStoreAnimFileSelected(this)" />
               <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-top:6px;">
                 <button type="button" class="secondary" onclick="document.getElementById('stAnimFile').click()">🎬 Choose MP4 / GIF / WebP</button>
                 <span id="stAnimFileName" style="font-size:12px; color:var(--muted);">Optional animation file</span>
@@ -954,7 +994,7 @@
     function getServerBaseUrl() {
       const el = document.getElementById('adminServerUrl');
       const raw = el ? el.value.trim().replace(/\/+$/, '') : '';
-      return raw || 'https://just-fun-voice.onrender.com';
+      return raw || 'https://just-fun-voice-qecg.onrender.com';
     }
 
     function getSecret() {
@@ -1093,24 +1133,27 @@
         document.getElementById('ruleInvWelcome').value = d.rules.inviteFriendWelcomeCoins;
         document.getElementById('ruleCheckInCoins').value = d.rules.dailyCheckInCoins;
 
-        // Users table
-        const uBody = document.getElementById('usersTableBody');
-        uBody.innerHTML = d.users.map(u => `
-          <tr>
-            <td><b>${u.userId}</b></td>
-            <td>${u.nickname || '-'}</td>
-            <td>
-              ${u.isBanned ? '<span class="badge ban">BANNED</span>' : (u.isOnline ? '<span class="badge ok">ONLINE</span>' : '<span class="badge">OFFLINE</span>')}
-            </td>
-            <td>Lv.${u.level || 0} / ✨${u.totalCharmPoints || 0}</td>
-            <td>🪙 ${(u.coins || 0).toLocaleString()} / 💎 ${(u.diamonds || 0).toLocaleString()}</td>
-            <td style="font-size:11px; color:var(--muted); max-width:180px; word-break:break-all;">${(u.deviceKeys || []).join(', ') || '-'}</td>
-            <td>
-              <button class="${u.isBanned ? 'secondary' : 'danger'}" style="padding:5px 9px; font-size:11px;" onclick="quickToggleBan('${u.userId}', ${!u.isBanned})">${u.isBanned ? 'Unban ID' : 'Ban ID'}</button>
-              <button class="secondary" style="padding:5px 9px; font-size:11px;" onclick="prefillWallet('${u.userId}')">+Coins</button>
-            </td>
-          </tr>
-        `).join('');
+        // Users table & Wallet Audit History
+        window._loadedUsers = d.users || [];
+        renderUsersTable();
+
+        const auditBody = document.getElementById('walletAuditTableBody');
+        if (auditBody) {
+          auditBody.innerHTML = (d.walletAuditLog || []).map(a => {
+            const sign = a.coinsDelta > 0 ? '+' : '';
+            const badgeCls = a.coinsDelta > 0 ? 'ok' : (a.coinsDelta < 0 ? 'ban' : '');
+            return `
+              <tr>
+                <td style="font-size:11px; color:var(--muted);">${new Date(a.createdAt || Date.now()).toLocaleString()}</td>
+                <td><b>${a.nickname || 'User'}</b> (${a.userId})</td>
+                <td><span class="badge ${badgeCls}">${a.mode} ${sign}${Number(a.coinsDelta || 0).toLocaleString()} 🪙</span></td>
+                <td>🪙 ${Number(a.previousCoins || 0).toLocaleString()} → <b>${Number(a.nextCoins || 0).toLocaleString()}</b></td>
+                <td style="font-size:12px; color:var(--muted);">${a.title || '-'}</td>
+              </tr>
+            `;
+          }).join('') || '<tr><td colspan="5" style="text-align:center;color:var(--muted);padding:14px;">No coin adjustments yet.</td></tr>';
+        }
+        updateWalletPreview();
 
         // Packs preview
         document.getElementById('packsPreview').innerHTML = Object.entries(d.rechargePacks || {})
@@ -1295,8 +1338,106 @@
       }
     }
 
-    function prefillWallet(uid) {
+    window._walletMode = 'ADD';
+    window._walletLookupCache = null;
+
+    function renderUsersTable() {
+      const uBody = document.getElementById('usersTableBody');
+      if (!uBody) return;
+      const q = (document.getElementById('userSearchInput')?.value || '').trim().toLowerCase();
+      const list = (window._loadedUsers || []).filter(u => {
+        if (!q) return true;
+        return String(u.userId || '').toLowerCase().includes(q) || String(u.nickname || '').toLowerCase().includes(q);
+      });
+      uBody.innerHTML = list.map(u => `
+        <tr>
+          <td><b>${u.userId}</b></td>
+          <td>${u.nickname || '-'}</td>
+          <td>
+            ${u.isBanned ? '<span class="badge ban">BANNED</span>' : (u.isOnline ? '<span class="badge ok">ONLINE</span>' : '<span class="badge">OFFLINE</span>')}
+          </td>
+          <td>Lv.${u.level || 0} / ✨${u.totalCharmPoints || 0}</td>
+          <td>🪙 ${(u.coins || 0).toLocaleString()} / 💎 ${(u.diamonds || 0).toLocaleString()}</td>
+          <td style="font-size:11px; color:var(--muted); max-width:180px; word-break:break-all;">${(u.deviceKeys || []).join(', ') || '-'}</td>
+          <td style="display:flex; gap:5px; flex-wrap:wrap;">
+            <button class="${u.isBanned ? 'secondary' : 'danger'}" style="padding:5px 8px; font-size:11px;" onclick="quickToggleBan('${u.userId}', ${!u.isBanned})">${u.isBanned ? 'Unban' : 'Ban'}</button>
+            <button style="padding:5px 8px; font-size:11px; background:#19cc9d; color:#062119;" onclick="prefillWallet('${u.userId}', 'ADD')">➕ Coins</button>
+            <button class="danger" style="padding:5px 8px; font-size:11px;" onclick="prefillWallet('${u.userId}', 'DEDUCT')">➖ Coins</button>
+            <button class="warn" style="padding:5px 8px; font-size:11px;" onclick="prefillWallet('${u.userId}', 'SET')">🎯 Set</button>
+          </td>
+        </tr>
+      `).join('') || '<tr><td colspan="7" style="text-align:center;color:var(--muted);padding:16px;">No matching users found.</td></tr>';
+    }
+
+    function setWalletMode(mode) {
+      window._walletMode = mode || 'ADD';
+      const bAdd = document.getElementById('walModeAdd');
+      const bDed = document.getElementById('walModeDeduct');
+      const bSet = document.getElementById('walModeSet');
+      if (bAdd) { bAdd.className = mode === 'ADD' ? '' : 'secondary'; bAdd.style.background = mode === 'ADD' ? '#19cc9d' : ''; bAdd.style.color = mode === 'ADD' ? '#062119' : ''; }
+      if (bDed) { bDed.className = mode === 'DEDUCT' ? 'danger' : 'secondary'; bDed.style.background = ''; bDed.style.color = ''; }
+      if (bSet) { bSet.className = mode === 'SET' ? 'warn' : 'secondary'; bSet.style.background = ''; bSet.style.color = ''; }
+      updateWalletPreview();
+    }
+
+    function setQuickCoinAmount(val) {
+      const el = document.getElementById('walCoinsAmount');
+      if (el) el.value = String(val);
+      updateWalletPreview();
+    }
+
+    function onWalletInputChanged() {
+      const uid = (document.getElementById('walUserId')?.value || '').trim();
+      const found = (window._loadedUsers || []).find(u => String(u.userId) === uid) || null;
+      window._walletLookupCache = found;
+      updateWalletPreview();
+      if (uid.length >= 6 && !found) {
+        clearTimeout(window._walLookupTimer);
+        window._walLookupTimer = setTimeout(async () => {
+          try {
+            const info = await api(`/api/admin/wallet/user/${encodeURIComponent(uid)}`);
+            if ((document.getElementById('walUserId')?.value || '').trim() === uid) {
+              window._walletLookupCache = info;
+              updateWalletPreview();
+            }
+          } catch (_) {}
+        }, 300);
+      }
+    }
+
+    function updateWalletPreview() {
+      const box = document.getElementById('walLivePreview');
+      const btn = document.getElementById('walApplyBtn');
+      const uid = (document.getElementById('walUserId')?.value || '').trim();
+      const rawAmt = Math.max(0, Math.trunc(Number(document.getElementById('walCoinsAmount')?.value || 0)));
+      const mode = window._walletMode || 'ADD';
+      if (btn) {
+        if (mode === 'ADD') { btn.className = ''; btn.textContent = `➕ Add ${rawAmt.toLocaleString()} Coins`; }
+        else if (mode === 'DEDUCT') { btn.className = 'danger'; btn.textContent = `➖ Deduct ${rawAmt.toLocaleString()} Coins`; }
+        else { btn.className = 'warn'; btn.textContent = `🎯 Set Exact Balance to ${rawAmt.toLocaleString()} Coins`; }
+      }
+      if (!box) return;
+      if (!uid) {
+        box.innerHTML = 'Enter an 8-Digit User ID above (ya All Users tab me ➕ / ➖ Coins click karein) to see live current balance &amp; preview.';
+        return;
+      }
+      const u = (window._loadedUsers || []).find(x => String(x.userId) === uid) || window._walletLookupCache;
+      const curCoins = Number(u?.coins || 0);
+      const curDiamonds = Number(u?.diamonds || 0);
+      const nextCoins = mode === 'ADD' ? (curCoins + rawAmt) : (mode === 'DEDUCT' ? Math.max(0, curCoins - rawAmt) : rawAmt);
+      const label = u?.nickname ? `${u.nickname} (ID: ${uid})` : `User ID: ${uid}`;
+      const statusBadge = u ? (u.isOnline ? '<span class="badge ok">ONLINE</span>' : '<span class="badge">OFFLINE</span>') : '<span class="badge">NEW/ID</span>';
+      box.innerHTML = `
+        <b>${label}</b> ${statusBadge} &nbsp;|&nbsp;
+        Current: <b>🪙 ${curCoins.toLocaleString()}</b> &nbsp;•&nbsp; 💎 ${curDiamonds.toLocaleString()}
+        &nbsp;→&nbsp; New Balance: <b style="color:${nextCoins >= curCoins ? '#4de8c0' : '#ff8787'};">🪙 ${nextCoins.toLocaleString()}</b>
+      `;
+    }
+
+    function prefillWallet(uid, mode = 'ADD') {
       document.getElementById('walUserId').value = uid;
+      setWalletMode(mode);
+      onWalletInputChanged();
       switchTab('wallet', document.querySelectorAll('.nav-btn')[1]);
     }
 
@@ -1337,11 +1478,16 @@
     async function adjustWallet() {
       try {
         const userId = document.getElementById('walUserId').value.trim();
-        const coinsDelta = Number(document.getElementById('walCoinsDelta').value || 0);
-        const diamondsDelta = Number(document.getElementById('walDiamondsDelta').value || 0);
-        const title = document.getElementById('walNote').value.trim();
-        await api('/api/admin/wallet/adjust', 'POST', { userId, coinsDelta, diamondsDelta, title });
-        showToast(`Wallet updated for ${userId}!`);
+        if (!userId) { showToast('Please enter 8-Digit User ID first!', true); return; }
+        const mode = window._walletMode || 'ADD';
+        const coinsAmount = Math.max(0, Math.trunc(Number(document.getElementById('walCoinsAmount').value || 0)));
+        const diamondsDelta = Math.trunc(Number(document.getElementById('walDiamondsDelta').value || 0));
+        const title = document.getElementById('walNote').value.trim() || (mode === 'DEDUCT' ? 'Admin Coin Deduction' : (mode === 'SET' ? 'Admin Balance Update' : 'Admin Coin Bonus'));
+        if (mode === 'SET' && coinsAmount === 0 && !confirm(`Reset User ${userId} Coins balance to 0?`)) {
+          return;
+        }
+        const res = await api('/api/admin/wallet/adjust', 'POST', { userId, mode, coinsAmount, diamondsDelta, title });
+        showToast(`✅ ${res.nickname || userId}: 🪙 ${Number(res.previousCoins || 0).toLocaleString()} → ${Number(res.coins || 0).toLocaleString()}`);
         loadAll();
       } catch (e) { showToast(e.message, true); }
     }
@@ -1415,40 +1561,186 @@
       if (btn.disabled) btn.textContent = '⏳ Uploading... ' + clamped + '%';
     }
 
-    function uploadDirectToCloudinary(sign, file, onFraction) {
-      return new Promise((resolve, reject) => {
-        const formData = new FormData();
-        formData.append('file', file);
-        formData.append('api_key', sign.apiKey);
-        formData.append('timestamp', String(sign.timestamp));
-        formData.append('signature', sign.signature);
-        formData.append('folder', sign.folder);
-        formData.append('public_id', sign.publicId);
+    async function snapshotFileToBlob(file, maxBytes = 78 * 1024 * 1024) {
+      if (!file) return null;
+      if (file instanceof Blob && !(file instanceof File)) return file;
+      if (file.size && file.size > maxBytes) return file;
+      try {
+        const buf = await file.arrayBuffer();
+        return new Blob([buf], { type: file.type || 'application/octet-stream' });
+      } catch (_) {
+        return file;
+      }
+    }
 
+    function sendCloudinaryFormXhr(url, formData, headers, onFraction) {
+      return new Promise((resolve, reject) => {
         const xhr = new XMLHttpRequest();
-        xhr.open('POST', sign.uploadUrl, true);
+        xhr.open('POST', url, true);
+        xhr.timeout = 180000;
+        if (headers) {
+          Object.keys(headers).forEach((k) => xhr.setRequestHeader(k, headers[k]));
+        }
         xhr.upload.onprogress = function(ev) {
-          if (ev.lengthComputable && ev.total > 0) {
+          if (ev.lengthComputable && ev.total > 0 && typeof onFraction === 'function') {
             onFraction(ev.loaded / ev.total);
           }
         };
         xhr.onload = function() {
           try {
             const data = JSON.parse(xhr.responseText || '{}');
-            if (xhr.status >= 200 && xhr.status < 300 && (data.secure_url || data.url)) {
-              resolve(data.secure_url || data.url);
+            if (xhr.status >= 200 && xhr.status < 300) {
+              resolve(data);
             } else {
               reject(new Error((data.error && data.error.message) || ('Cloudinary HTTP ' + xhr.status)));
             }
-          } catch (err) {
+          } catch (_) {
             reject(new Error('Cloudinary upload failed (HTTP ' + xhr.status + ')'));
           }
+        };
+        xhr.ontimeout = function() {
+          reject(new Error('Cloudinary upload timed out'));
         };
         xhr.onerror = function() {
           reject(new Error('Network error while uploading directly to Cloudinary'));
         };
         xhr.send(formData);
       });
+    }
+
+    async function uploadDirectToCloudinary(sign, fileOrBlob, onFraction, explicitName) {
+      const blob = await snapshotFileToBlob(fileOrBlob);
+      const totalSize = blob.size || 0;
+      const safeName = explicitName || (fileOrBlob && fileOrBlob.name) || (sign.resourceType === 'video' ? 'animation.mp4' : 'artwork.png');
+      const CHUNK_SIZE = 5500000; // 5.5 MB chunks (Cloudinary signed chunked upload minimum is 5 MB)
+
+      if (totalSize > CHUNK_SIZE) {
+        const uniqueUploadId = 'jf_' + Date.now() + '_' + Math.random().toString(36).slice(2, 10);
+        let start = 0;
+        let lastResp = null;
+        while (start < totalSize) {
+          const end = Math.min(totalSize, start + CHUNK_SIZE);
+          const chunk = blob.slice(start, end);
+          const contentRange = `bytes ${start}-${end - 1}/${totalSize}`;
+          let chunkResp = null;
+          let lastChunkErr = null;
+          for (let attempt = 1; attempt <= 2; attempt++) {
+            try {
+              const fd = new FormData();
+              fd.append('file', chunk, safeName);
+              fd.append('api_key', sign.apiKey);
+              fd.append('timestamp', String(sign.timestamp));
+              fd.append('signature', sign.signature);
+              fd.append('folder', sign.folder);
+              fd.append('public_id', sign.publicId);
+              chunkResp = await sendCloudinaryFormXhr(
+                sign.uploadUrl,
+                fd,
+                {
+                  'X-Unique-Upload-Id': uniqueUploadId,
+                  'Content-Range': contentRange
+                },
+                (chunkFrac) => {
+                  if (typeof onFraction === 'function') {
+                    onFraction((start + chunkFrac * (end - start)) / totalSize);
+                  }
+                }
+              );
+              break;
+            } catch (err) {
+              lastChunkErr = err;
+              if (attempt < 2) await new Promise((r) => setTimeout(r, 700));
+            }
+          }
+          if (!chunkResp) throw lastChunkErr || new Error('Chunked Cloudinary upload failed');
+          lastResp = chunkResp;
+          start = end;
+        }
+        if (lastResp && (lastResp.secure_url || lastResp.url)) {
+          return lastResp.secure_url || lastResp.url;
+        }
+        throw new Error('Cloudinary chunked upload did not return a URL');
+      }
+
+      let lastErr = null;
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        try {
+          const formData = new FormData();
+          formData.append('file', blob, safeName);
+          formData.append('api_key', sign.apiKey);
+          formData.append('timestamp', String(sign.timestamp));
+          formData.append('signature', sign.signature);
+          formData.append('folder', sign.folder);
+          formData.append('public_id', sign.publicId);
+          const data = await sendCloudinaryFormXhr(sign.uploadUrl, formData, null, onFraction);
+          if (data && (data.secure_url || data.url)) {
+            return data.secure_url || data.url;
+          }
+          throw new Error((data && data.error && data.error.message) || 'Cloudinary did not return a URL');
+        } catch (err) {
+          lastErr = err;
+          if (attempt < 2) await new Promise((r) => setTimeout(r, 600));
+        }
+      }
+      throw lastErr || new Error('Network error while uploading directly to Cloudinary');
+    }
+
+    function sendRawRelayXhr(method, url, blob, mimeType, key, onFraction) {
+      return new Promise((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open(method, url, true);
+        xhr.timeout = 240000;
+        xhr.setRequestHeader('x-admin-key', key);
+        xhr.setRequestHeader('x-admin-secret', key);
+        xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+        if (mimeType) xhr.setRequestHeader('x-file-mime', mimeType);
+        xhr.upload.onprogress = function(ev) {
+          if (ev.lengthComputable && ev.total > 0 && typeof onFraction === 'function') {
+            onFraction(ev.loaded / ev.total);
+          }
+        };
+        xhr.onload = function() {
+          let data = {};
+          try { data = JSON.parse(xhr.responseText || '{}'); } catch (_) {}
+          if (xhr.status >= 200 && xhr.status < 300 && (data.url || data.downloadUrl)) {
+            resolve(data.url || data.downloadUrl);
+          } else {
+            reject(new Error(data.error || ('Server relay HTTP ' + xhr.status)));
+          }
+        };
+        xhr.ontimeout = function() {
+          reject(new Error('Server relay upload timed out'));
+        };
+        xhr.onerror = function() {
+          reject(new Error('Network error during server relay upload'));
+        };
+        xhr.send(blob);
+      });
+    }
+
+    async function uploadViaServerRelay(blob, mimeType, kind, scope, onStatus) {
+      const base = getServerBaseUrl();
+      const key = getSecret();
+      const safeKind = kind === 'video' ? 'video' : 'icon';
+      const safeScope = scope === 'medals' ? 'medals' : 'store';
+      const endpoints = [
+        { method: 'POST', url: `${base}/api/admin/catalog/upload-raw?kind=${encodeURIComponent(safeKind)}&scope=${encodeURIComponent(safeScope)}` },
+        { method: 'PUT', url: `${base}/api/admin/catalog/upload-raw?kind=${encodeURIComponent(safeKind)}&scope=${encodeURIComponent(safeScope)}` },
+        { method: 'POST', url: `${base}/api/admin/storage/upload?kind=${encodeURIComponent(safeKind)}` },
+        { method: 'PUT', url: `${base}/api/admin/storage/upload?kind=${encodeURIComponent(safeKind)}` }
+      ];
+      let lastRelayErr = '';
+      for (const ep of endpoints) {
+        try {
+          if (onStatus) onStatus(`🔄 Relaying ${safeKind} via JustFun server...`);
+          return await sendRawRelayXhr(ep.method, ep.url, blob, mimeType, key, (f) => {
+            if (onStatus) onStatus(`🔄 Relaying ${safeKind} via server... ${Math.round(f * 100)}%`);
+          });
+        } catch (err) {
+          lastRelayErr = (err && err.message) ? err.message : 'Server relay failed';
+        }
+      }
+      throw new Error(lastRelayErr || 'Server relay upload failed');
     }
 
     async function uploadAndSaveMp4Gift() {
@@ -1473,23 +1765,50 @@
 
       try {
         const isVideoGiftFile = Boolean(videoFile.type && videoFile.type.startsWith('video/')) ||
-          /\.(mp4|webm|mov|mkv)$/i.test(videoFile.name || '');
+          /\.(mp4|webm|mov|mkv|m4v|3gp)$/i.test(videoFile.name || '');
         const animSignKind = isVideoGiftFile ? 'video' : 'icon';
-        setMp4UploadProgress(1, `Preparing direct Cloudinary ${isVideoGiftFile ? 'MP4 video' : 'GIF/WebP'} upload...`);
-        const videoSign = await api('/api/admin/cloudinary/sign', 'POST', { kind: animSignKind });
-        const videoUrl = await uploadDirectToCloudinary(
-          videoSign,
-          videoFile,
-          (f) => setMp4UploadProgress(2 + f * 73, `Uploading ${isVideoGiftFile ? 'MP4 video' : 'GIF/WebP animation'} directly to Cloudinary...`)
-        );
+        const videoBlob = await snapshotFileToBlob(videoFile);
+        const thumbBlob = await snapshotFileToBlob(thumbFile);
 
-        setMp4UploadProgress(76, 'Preparing direct Cloudinary thumbnail upload...');
-        const iconSign = await api('/api/admin/cloudinary/sign', 'POST', { kind: 'icon' });
-        const iconUrl = await uploadDirectToCloudinary(
-          iconSign,
-          thumbFile,
-          (f) => setMp4UploadProgress(76 + f * 16, 'Uploading Thumbnail icon directly to Cloudinary...')
-        );
+        setMp4UploadProgress(1, `Preparing ${isVideoGiftFile ? 'MP4 video' : 'GIF/WebP'} upload...`);
+        let videoUrl = '';
+        try {
+          const videoSign = await api('/api/admin/cloudinary/sign', 'POST', { kind: animSignKind });
+          videoUrl = await uploadDirectToCloudinary(
+            videoSign,
+            videoBlob,
+            (f) => setMp4UploadProgress(2 + f * 73, `Uploading ${isVideoGiftFile ? 'MP4 video' : 'GIF/WebP animation'} directly to Cloudinary...`),
+            videoFile.name
+          );
+        } catch (_) {
+          videoUrl = await uploadViaServerRelay(
+            videoBlob,
+            videoFile.type || (isVideoGiftFile ? 'video/mp4' : 'image/gif'),
+            animSignKind,
+            'store',
+            (m) => setMp4UploadProgress(35, m)
+          );
+        }
+
+        setMp4UploadProgress(76, 'Uploading Thumbnail icon...');
+        let iconUrl = '';
+        try {
+          const iconSign = await api('/api/admin/cloudinary/sign', 'POST', { kind: 'icon' });
+          iconUrl = await uploadDirectToCloudinary(
+            iconSign,
+            thumbBlob,
+            (f) => setMp4UploadProgress(76 + f * 16, 'Uploading Thumbnail icon directly to Cloudinary...'),
+            thumbFile.name
+          );
+        } catch (_) {
+          iconUrl = await uploadViaServerRelay(
+            thumbBlob,
+            thumbFile.type || 'image/png',
+            'icon',
+            'store',
+            (m) => setMp4UploadProgress(84, m)
+          );
+        }
 
         setMp4UploadProgress(94, 'Saving Cloudinary gift URLs to database...');
         await api('/api/admin/gifts/upload-save', 'POST', {
@@ -1541,14 +1860,19 @@
       } catch (e) { showToast(e.message, true); }
     }
 
-    async function uploadCatalogMediaSmart(file, compressedDataUrl, kind, scope, onStatus) {
-      if (!file && !compressedDataUrl) return '';
+    async function uploadCatalogMediaSmart(file, compressedDataUrl, kind, scope, onStatus, preSnapshottedBlob = null, metaInfo = null) {
+      if (!file && !preSnapshottedBlob && !compressedDataUrl) return '';
       const safeKind = kind === 'video' ? 'video' : 'icon';
       const safeScope = scope === 'medals' ? 'medals' : 'store';
-      let lastCloudErr = '';
+      let directErr = '';
+      let relayErr = '';
 
-      if (file) {
-        // 1. Direct Browser -> Cloudinary signed upload (zero Render memory overhead, preserves GIF/WebP/PNG/MP4)
+      const uploadBlob = preSnapshottedBlob || (file ? await snapshotFileToBlob(file) : null);
+      const fileName = (metaInfo && metaInfo.name) || (file && file.name) || (safeKind === 'video' ? 'entry.mp4' : 'icon.png');
+      const fileMime = (metaInfo && metaInfo.type) || (file && file.type) || (uploadBlob && uploadBlob.type) || (safeKind === 'video' ? 'video/mp4' : 'image/png');
+
+      if (uploadBlob && uploadBlob.size > 0) {
+        // 1. Direct Browser -> Cloudinary signed upload (auto-chunked >5.5MB with retry)
         try {
           if (onStatus) onStatus(`Signing Cloudinary ${safeScope} upload...`);
           let sign = null;
@@ -1558,38 +1882,23 @@
             sign = await api('/api/admin/cloudinary/sign', 'POST', { kind: safeKind });
           }
           if (sign && sign.uploadUrl && sign.apiKey) {
-            return await uploadDirectToCloudinary(sign, file, (f) => {
+            return await uploadDirectToCloudinary(sign, uploadBlob, (f) => {
               if (onStatus) onStatus(`☁️ Uploading ${safeScope} ${safeKind} to Cloudinary... ${Math.round(f * 100)}%`);
-            });
+            }, fileName);
           }
         } catch (err1) {
-          lastCloudErr = err1 && err1.message ? err1.message : 'Cloudinary sign/direct upload failed';
+          directErr = err1 && err1.message ? err1.message : 'Cloudinary direct upload failed';
         }
 
-        // 2. Fallback: Raw binary relay to backend -> Cloudinary (bypasses 2MB JSON limit)
+        // 2. Reliable Server Relay Fallback (POST/PUT binary -> Render -> Cloudinary)
         try {
-          if (onStatus) onStatus(`Relaying ${safeKind} via server to Cloudinary...`);
-          const base = document.getElementById('adminServerUrl').value.trim().replace(/\/$/, '');
-          const key = document.getElementById('adminKey').value.trim();
-          const res = await fetch(`${base}/api/admin/catalog/upload-raw?kind=${encodeURIComponent(safeKind)}&scope=${encodeURIComponent(safeScope)}`, {
-            method: 'PUT',
-            headers: {
-              'x-admin-key': key,
-              'Content-Type': file.type || (safeKind === 'video' ? 'video/mp4' : 'application/octet-stream')
-            },
-            body: file
-          });
-          const data = await res.json().catch(() => ({}));
-          if (res.ok && (data.url || data.downloadUrl)) {
-            return data.url || data.downloadUrl;
-          }
-          if (data && data.error) lastCloudErr = data.error;
+          return await uploadViaServerRelay(uploadBlob, fileMime, safeKind, safeScope, onStatus);
         } catch (err2) {
-          if (!lastCloudErr && err2 && err2.message) lastCloudErr = err2.message;
+          relayErr = err2 && err2.message ? err2.message : 'Server relay upload failed';
         }
       }
 
-      // 3. Only if server Cloudinary isn't configured, allow small icon inline fallback via upload-media
+      // 3. Small icon inline fallback via upload-media
       if (compressedDataUrl) {
         if (onStatus) onStatus('Saving fallback icon...');
         const up = await api('/api/admin/catalog/upload-media', 'POST', {
@@ -1601,10 +1910,15 @@
           return up.url || up.downloadUrl;
         }
       }
-      throw new Error(lastCloudErr || 'Cloudinary upload failed. Check CLOUDINARY env variables on Render.');
+      const combined = [directErr, relayErr].filter(Boolean).join(' | Relay: ');
+      throw new Error(combined || 'Cloudinary upload failed. Check CLOUDINARY env variables on Render.');
     }
 
     var selectedStoreIconDataUrl = '';
+    var selectedStoreIconBlob = null;
+    var selectedStoreIconMeta = null;
+    var selectedStoreAnimBlob = null;
+    var selectedStoreAnimMeta = null;
     var selectedMedalIconDataUrl = '';
 
     function quickSelectStoreCat(cat) {
@@ -1743,17 +2057,22 @@
       let src = '';
       let isVid = false;
 
-      if (animFile) {
+      const animSource = selectedStoreAnimBlob || animFile;
+      const iconSource = selectedStoreIconBlob || iconFile;
+
+      if (animSource) {
         if (_stEntryObjectUrl) try { URL.revokeObjectURL(_stEntryObjectUrl); } catch (_) {}
-        _stEntryObjectUrl = URL.createObjectURL(animFile);
+        _stEntryObjectUrl = URL.createObjectURL(animSource);
         src = _stEntryObjectUrl;
-        isVid = String(animFile.type || '').startsWith('video/') || /\.(mp4|webm|mov|mkv)$/i.test(animFile.name || '');
+        const aType = (selectedStoreAnimMeta && selectedStoreAnimMeta.type) || (animFile && animFile.type) || '';
+        const aName = (selectedStoreAnimMeta && selectedStoreAnimMeta.name) || (animFile && animFile.name) || '';
+        isVid = String(aType).startsWith('video/') || /\.(mp4|webm|mov|mkv|m4v|3gp)$/i.test(aName);
       } else if (animUrl) {
         src = animUrl;
-        isVid = /\.(mp4|webm|mov|mkv)(\?|$)/i.test(animUrl) || animUrl.includes('/video/upload/') || animUrl.startsWith('data:video');
-      } else if (iconFile) {
+        isVid = /\.(mp4|webm|mov|mkv|m4v|3gp)(\?|$)/i.test(animUrl) || animUrl.includes('/video/upload/') || animUrl.startsWith('data:video');
+      } else if (iconSource) {
         if (_stEntryObjectUrl) try { URL.revokeObjectURL(_stEntryObjectUrl); } catch (_) {}
-        _stEntryObjectUrl = URL.createObjectURL(iconFile);
+        _stEntryObjectUrl = URL.createObjectURL(iconSource);
         src = _stEntryObjectUrl;
         isVid = false;
       } else if (iconUrl) {
@@ -1944,35 +2263,42 @@
       const prev = document.getElementById('stIconPreview');
       if (!f) {
         selectedStoreIconDataUrl = '';
+        selectedStoreIconBlob = null;
+        selectedStoreIconMeta = null;
         lbl.textContent = 'No image selected';
         prev.style.display = 'none';
         updateStoreFrameDpOverlay();
+        updateStoreEntryMediaSource();
         return;
       }
       try {
+        selectedStoreIconMeta = { name: f.name || 'icon.png', type: f.type || 'image/png', size: f.size || 0 };
+        selectedStoreIconBlob = await snapshotFileToBlob(f);
         const mime = String(f.type || '').toLowerCase();
         const isAnimatedFmt = mime.includes('gif') || mime.includes('webp') || /\.gif$/i.test(f.name || '') || /\.webp$/i.test(f.name || '');
         if (isAnimatedFmt) {
           selectedStoreIconDataUrl = f.size <= 600000
-            ? await new Promise((res, rej) => { const r = new FileReader(); r.onload = (e) => res(e.target.result); r.onerror = () => rej(new Error('GIF read failed')); r.readAsDataURL(f); })
+            ? await new Promise((res, rej) => { const r = new FileReader(); r.onload = (e) => res(e.target.result); r.onerror = () => rej(new Error('GIF read failed')); r.readAsDataURL(selectedStoreIconBlob); })
             : '';
         } else {
           selectedStoreIconDataUrl = await compressImageFileToDataUrl(f, 900, 900, 0.90, true);
         }
         const mb = (f.size / (1024 * 1024)).toFixed(2);
         lbl.textContent = '✅ ' + f.name + ' (' + mb + ' MB)';
-        prev.src = URL.createObjectURL(f);
+        prev.src = URL.createObjectURL(selectedStoreIconBlob || f);
         prev.style.display = 'block';
         updateStoreFrameDpOverlay();
         updateStoreEntryMediaSource();
       } catch (e) { showToast(e.message, true); }
     }
 
-    function onStoreAnimFileSelected(input) {
+    async function onStoreAnimFileSelected(input) {
       const f = input.files && input.files[0];
       const lbl = document.getElementById('stAnimFileName');
       const animPrev = document.getElementById('stAnimPreview');
       if (!f) {
+        selectedStoreAnimBlob = null;
+        selectedStoreAnimMeta = null;
         lbl.textContent = 'Optional animation file';
         if (animPrev) animPrev.style.display = 'none';
         updateStoreFrameDpOverlay();
@@ -1980,11 +2306,14 @@
         return;
       }
       const mb = (f.size / (1024 * 1024)).toFixed(2);
+      lbl.textContent = '⏳ Reading ' + f.name + ' (' + mb + ' MB)...';
+      selectedStoreAnimMeta = { name: f.name || 'entry.mp4', type: f.type || '', size: f.size || 0 };
+      selectedStoreAnimBlob = await snapshotFileToBlob(f);
       lbl.textContent = '✅ ' + f.name + ' (' + mb + ' MB)';
       const isImgAnim = String(f.type || '').startsWith('image/') || /\.(gif|webp|png|jpg|jpeg)$/i.test(f.name || '');
       if (animPrev) {
         if (isImgAnim) {
-          animPrev.src = URL.createObjectURL(f);
+          animPrev.src = URL.createObjectURL(selectedStoreAnimBlob || f);
           animPrev.style.display = 'block';
         } else {
           animPrev.style.display = 'none';
@@ -2039,6 +2368,10 @@
       document.getElementById('stIconFile').value = '';
       document.getElementById('stAnimFile').value = '';
       selectedStoreIconDataUrl = '';
+      selectedStoreIconBlob = null;
+      selectedStoreIconMeta = null;
+      selectedStoreAnimBlob = null;
+      selectedStoreAnimMeta = null;
       document.getElementById('stIconFileName').textContent = 'No image selected';
       document.getElementById('stAnimFileName').textContent = 'Optional animation file';
       document.getElementById('stIconPreview').style.display = 'none';
@@ -2082,6 +2415,10 @@
       if (document.getElementById('stEntryFeatherEdges')) document.getElementById('stEntryFeatherEdges').checked = Boolean(item.entryFeatherEdges);
       setStoreEntryDisplayMode(item.entryDisplayMode || 'FULLSCREEN');
       selectedStoreIconDataUrl = '';
+      selectedStoreIconBlob = null;
+      selectedStoreIconMeta = null;
+      selectedStoreAnimBlob = null;
+      selectedStoreAnimMeta = null;
       previewStoreIconUrl(item.iconUrl || '');
       previewStoreAnimUrl(item.animationUrl || '');
       document.getElementById('btnSaveStoreItem').textContent = '💾 Save Updated Store Item';
@@ -2095,6 +2432,7 @@
       const btn = document.getElementById('btnSaveStoreItem');
       const progWrap = document.getElementById('stUploadProgressWrap');
       const progTxt = document.getElementById('stUploadProgressText');
+      const previewVid = document.getElementById('stEntryPreviewVideo');
       try {
         const name = document.getElementById('stItemName').value.trim();
         if (!name) return showToast('Please enter Item Name', true);
@@ -2102,28 +2440,50 @@
         const customId = document.getElementById('stItemId').value.trim() || `${cat.toLowerCase().slice(0, 3)}_${Date.now()}`;
 
         btn.disabled = true;
+        if (previewVid) {
+          try { previewVid.pause(); } catch (_) {}
+        }
         let iconUrl = document.getElementById('stItemIconUrl').value.trim();
         let animationUrl = document.getElementById('stItemAnimUrl').value.trim();
         const iconFile = document.getElementById('stIconFile').files[0];
         const animFile = document.getElementById('stAnimFile').files[0];
 
-        if (iconFile || (!iconUrl && selectedStoreIconDataUrl)) {
+        if (selectedStoreIconBlob || iconFile || (!iconUrl && selectedStoreIconDataUrl)) {
           progWrap.style.display = 'block';
-          iconUrl = await uploadCatalogMediaSmart(iconFile, selectedStoreIconDataUrl, 'icon', 'store', (m) => { progTxt.textContent = m; });
+          iconUrl = await uploadCatalogMediaSmart(
+            iconFile,
+            selectedStoreIconDataUrl,
+            'icon',
+            'store',
+            (m) => { progTxt.textContent = m; },
+            selectedStoreIconBlob,
+            selectedStoreIconMeta
+          );
         }
-        if (animFile) {
+        if (selectedStoreAnimBlob || animFile) {
           progWrap.style.display = 'block';
-          const isVid = String(animFile.type || '').startsWith('video/') || /\.(mp4|webm|mov|mkv)$/i.test(animFile.name || '');
+          const aType = (selectedStoreAnimMeta && selectedStoreAnimMeta.type) || (animFile && animFile.type) || '';
+          const aName = (selectedStoreAnimMeta && selectedStoreAnimMeta.name) || (animFile && animFile.name) || '';
+          const isVid = String(aType).startsWith('video/') || /\.(mp4|webm|mov|mkv|m4v|3gp)$/i.test(aName);
           const animKind = isVid ? 'video' : 'icon';
+          const animBlobOrFile = selectedStoreAnimBlob || animFile;
           let animDataFallback = '';
-          if (!isVid && animFile.size <= 600000) {
-            animDataFallback = await new Promise((res, rej) => { const r = new FileReader(); r.onload = (e) => res(e.target.result); r.onerror = () => rej(new Error('Anim read failed')); r.readAsDataURL(animFile); });
+          if (!isVid && animBlobOrFile && animBlobOrFile.size <= 600000) {
+            animDataFallback = await new Promise((res, rej) => { const r = new FileReader(); r.onload = (e) => res(e.target.result); r.onerror = () => rej(new Error('Anim read failed')); r.readAsDataURL(animBlobOrFile); });
           }
-          animationUrl = await uploadCatalogMediaSmart(animFile, animDataFallback, animKind, 'store', (m) => { progTxt.textContent = m; });
+          animationUrl = await uploadCatalogMediaSmart(
+            animFile,
+            animDataFallback,
+            animKind,
+            'store',
+            (m) => { progTxt.textContent = m; },
+            selectedStoreAnimBlob,
+            selectedStoreAnimMeta
+          );
         }
 
         // If user uploaded GIF/WebP in Box 2 without Box 1 artwork, mirror it into iconUrl so Store grid cards show it!
-        const animIsImage = Boolean(animationUrl) && !/\.(mp4|webm|mov|mkv)(\?|$)/i.test(animationUrl) && !animationUrl.startsWith('data:video');
+        const animIsImage = Boolean(animationUrl) && !/\.(mp4|webm|mov|mkv|m4v|3gp)(\?|$)/i.test(animationUrl) && !animationUrl.includes('/video/upload/') && !animationUrl.startsWith('data:video');
         if (!iconUrl && animIsImage) {
           iconUrl = animationUrl;
         }

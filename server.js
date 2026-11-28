@@ -3280,13 +3280,50 @@ const EMBEDDED_ADMIN_HTML = `<!DOCTYPE html>
 
       <section class="panel" id="panel-wallet">
         <div class="card">
-          <h3>💰 Add / Deduct User Coins & Diamonds (Live Sync)</h3>
+          <h3>💰 Add / Deduct / Set User Coins &amp; Diamonds (Live Real-Time Sync)</h3>
+          <div style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:12px;">
+            <button type="button" id="walModeAdd" onclick="setWalletMode('ADD')" style="background:#19cc9d; color:#062119;">➕ Add Coins (Badhao)</button>
+            <button type="button" id="walModeDeduct" class="secondary" onclick="setWalletMode('DEDUCT')">➖ Deduct Coins (Kam Karo)</button>
+            <button type="button" id="walModeSet" class="secondary" onclick="setWalletMode('SET')">🎯 Set Exact Coins</button>
+          </div>
           <div class="form-grid">
-            <input id="walUserId" placeholder="8-Digit User ID" />
-            <input id="walCoinsDelta" type="number" placeholder="Coins (+Add or -Deduct)" value="100000" />
-            <input id="walDiamondsDelta" type="number" placeholder="Diamonds (+Add or -Deduct)" value="0" />
-            <input id="walNote" placeholder="Reason / Title" value="Admin Wallet Adjustment" />
-            <button onclick="adjustWallet()">⚡ Apply to Wallet</button>
+            <input id="walUserId" placeholder="8-Digit User ID (e.g. 12345678)" oninput="onWalletInputChanged()" />
+            <input id="walCoinsAmount" type="number" min="0" placeholder="Coins Amount (e.g. 50000)" value="100000" oninput="updateWalletPreview()" />
+            <input id="walDiamondsDelta" type="number" placeholder="Diamonds (+Add / -Deduct, optional)" value="0" oninput="updateWalletPreview()" />
+            <input id="walNote" placeholder="Reason / Note" value="Admin Wallet Adjustment" />
+          </div>
+          <div style="display:flex; gap:6px; flex-wrap:wrap; margin-bottom:12px; align-items:center;">
+            <span style="font-size:12px; color:var(--muted);">Quick Amount:</span>
+            <button type="button" class="secondary" style="padding:5px 10px; font-size:12px;" onclick="setQuickCoinAmount(1000)">1K</button>
+            <button type="button" class="secondary" style="padding:5px 10px; font-size:12px;" onclick="setQuickCoinAmount(5000)">5K</button>
+            <button type="button" class="secondary" style="padding:5px 10px; font-size:12px;" onclick="setQuickCoinAmount(10000)">10K</button>
+            <button type="button" class="secondary" style="padding:5px 10px; font-size:12px;" onclick="setQuickCoinAmount(50000)">50K</button>
+            <button type="button" class="secondary" style="padding:5px 10px; font-size:12px;" onclick="setQuickCoinAmount(100000)">1L</button>
+            <button type="button" class="secondary" style="padding:5px 10px; font-size:12px;" onclick="setQuickCoinAmount(500000)">5L</button>
+            <button type="button" class="secondary" style="padding:5px 10px; font-size:12px;" onclick="setQuickCoinAmount(1000000)">10L</button>
+            <button type="button" class="secondary" style="padding:5px 10px; font-size:12px;" onclick="setQuickCoinAmount(0)">0</button>
+          </div>
+          <div id="walLivePreview" style="background:rgba(255,255,255,0.04); border:1px solid var(--border); border-radius:10px; padding:10px 12px; font-size:13px; color:var(--muted); margin-bottom:12px;">
+            Enter an 8-Digit User ID above (ya All Users tab me ➕ / ➖ Coins click karein) to see live current balance &amp; preview.
+          </div>
+          <button id="walApplyBtn" onclick="adjustWallet()">➕ Add Coins Now</button>
+        </div>
+
+        <div class="card">
+          <h3>📜 Recent Admin Coin Adjustments</h3>
+          <div style="overflow-x:auto;">
+            <table>
+              <thead>
+                <tr>
+                  <th>Time</th>
+                  <th>User</th>
+                  <th>Action</th>
+                  <th>Before → After</th>
+                  <th>Reason</th>
+                </tr>
+              </thead>
+              <tbody id="walletAuditTableBody"></tbody>
+            </table>
           </div>
         </div>
 
@@ -3679,19 +3716,24 @@ const EMBEDDED_ADMIN_HTML = `<!DOCTYPE html>
         document.getElementById('ruleInvWelcome').value = d.rules.inviteFriendWelcomeCoins;
         document.getElementById('ruleCheckInCoins').value = d.rules.dailyCheckInCoins;
 
-        const uBody = document.getElementById('usersTableBody');
-        uBody.innerHTML = d.users.map(u => '<tr>' +
-          '<td><b>' + u.userId + '</b></td>' +
-          '<td>' + (u.nickname || '-') + '</td>' +
-          '<td>' + (u.isBanned ? '<span class="badge ban">BANNED</span>' : (u.isOnline ? '<span class="badge ok">ONLINE</span>' : '<span class="badge">OFFLINE</span>')) + '</td>' +
-          '<td>Lv.' + (u.level || 0) + ' / ✨' + (u.totalCharmPoints || 0) + '</td>' +
-          '<td>🪙 ' + Number(u.coins || 0).toLocaleString() + ' / 💎 ' + Number(u.diamonds || 0).toLocaleString() + '</td>' +
-          '<td style="font-size:11px; color:var(--muted); max-width:180px; word-break:break-all;">' + ((u.deviceKeys || []).join(', ') || '-') + '</td>' +
-          '<td>' +
-            '<button class="' + (u.isBanned ? 'secondary' : 'danger') + '" style="padding:5px 9px; font-size:11px; margin-right:4px;" onclick="quickToggleBan(\\'' + u.userId + '\\', ' + (!u.isBanned) + ')">' + (u.isBanned ? 'Unban ID' : 'Ban ID') + '</button>' +
-            '<button class="secondary" style="padding:5px 9px; font-size:11px;" onclick="prefillWallet(\\'' + u.userId + '\\')">+Coins</button>' +
-          '</td></tr>'
-        ).join('');
+        window._loadedUsers = d.users || [];
+        renderUsersTable();
+
+        const auditBody = document.getElementById('walletAuditTableBody');
+        if (auditBody) {
+          auditBody.innerHTML = (d.walletAuditLog || []).map(a => {
+            const sign = a.coinsDelta > 0 ? '+' : '';
+            const badgeCls = a.coinsDelta > 0 ? 'ok' : (a.coinsDelta < 0 ? 'ban' : '');
+            return '<tr>' +
+              '<td style="font-size:11px;color:var(--muted);">' + new Date(a.createdAt || Date.now()).toLocaleString() + '</td>' +
+              '<td><b>' + (a.nickname || 'User') + '</b> (' + a.userId + ')</td>' +
+              '<td><span class="badge ' + badgeCls + '">' + a.mode + ' ' + sign + Number(a.coinsDelta || 0).toLocaleString() + ' 🪙</span></td>' +
+              '<td>🪙 ' + Number(a.previousCoins || 0).toLocaleString() + ' → <b>' + Number(a.nextCoins || 0).toLocaleString() + '</b></td>' +
+              '<td style="font-size:12px;color:var(--muted);">' + (a.title || '-') + '</td>' +
+            '</tr>';
+          }).join('') || '<tr><td colspan="5" style="text-align:center;color:var(--muted);padding:14px;">No coin adjustments yet.</td></tr>';
+        }
+        updateWalletPreview();
 
         document.getElementById('packsPreview').innerHTML = Object.entries(d.rechargePacks || {})
           .map(([k, v]) => '<b>' + k + '</b>: ' + Number(v.coins).toLocaleString() + ' Coins (₹' + v.priceInr + ')')
@@ -3798,8 +3840,94 @@ const EMBEDDED_ADMIN_HTML = `<!DOCTYPE html>
       }
     }
 
-    function prefillWallet(uid) {
+    window._walletMode = 'ADD';
+    window._walletLookupCache = null;
+
+    function renderUsersTable() {
+      const uBody = document.getElementById('usersTableBody');
+      if (!uBody) return;
+      const list = window._loadedUsers || [];
+      uBody.innerHTML = list.map(u => '<tr>' +
+        '<td><b>' + u.userId + '</b></td>' +
+        '<td>' + (u.nickname || '-') + '</td>' +
+        '<td>' + (u.isBanned ? '<span class="badge ban">BANNED</span>' : (u.isOnline ? '<span class="badge ok">ONLINE</span>' : '<span class="badge">OFFLINE</span>')) + '</td>' +
+        '<td>Lv.' + (u.level || 0) + ' / ✨' + (u.totalCharmPoints || 0) + '</td>' +
+        '<td>🪙 ' + Number(u.coins || 0).toLocaleString() + ' / 💎 ' + Number(u.diamonds || 0).toLocaleString() + '</td>' +
+        '<td style="font-size:11px; color:var(--muted); max-width:180px; word-break:break-all;">' + ((u.deviceKeys || []).join(', ') || '-') + '</td>' +
+        '<td style="display:flex; gap:4px; flex-wrap:wrap;">' +
+          '<button class="' + (u.isBanned ? 'secondary' : 'danger') + '" style="padding:5px 8px; font-size:11px;" onclick="quickToggleBan(\\'' + u.userId + '\\', ' + (!u.isBanned) + ')">' + (u.isBanned ? 'Unban' : 'Ban') + '</button>' +
+          '<button style="padding:5px 8px; font-size:11px; background:#19cc9d; color:#062119;" onclick="prefillWallet(\\'' + u.userId + '\\', \\'ADD\\')">➕ Coins</button>' +
+          '<button class="danger" style="padding:5px 8px; font-size:11px;" onclick="prefillWallet(\\'' + u.userId + '\\', \\'DEDUCT\\')">➖ Coins</button>' +
+          '<button class="warn" style="padding:5px 8px; font-size:11px;" onclick="prefillWallet(\\'' + u.userId + '\\', \\'SET\\')">🎯 Set</button>' +
+        '</td></tr>'
+      ).join('');
+    }
+
+    function setWalletMode(mode) {
+      window._walletMode = mode || 'ADD';
+      const bAdd = document.getElementById('walModeAdd');
+      const bDed = document.getElementById('walModeDeduct');
+      const bSet = document.getElementById('walModeSet');
+      if (bAdd) { bAdd.className = mode === 'ADD' ? '' : 'secondary'; bAdd.style.background = mode === 'ADD' ? '#19cc9d' : ''; bAdd.style.color = mode === 'ADD' ? '#062119' : ''; }
+      if (bDed) { bDed.className = mode === 'DEDUCT' ? 'danger' : 'secondary'; bDed.style.background = ''; bDed.style.color = ''; }
+      if (bSet) { bSet.className = mode === 'SET' ? 'warn' : 'secondary'; bSet.style.background = ''; bSet.style.color = ''; }
+      updateWalletPreview();
+    }
+
+    function setQuickCoinAmount(val) {
+      const el = document.getElementById('walCoinsAmount');
+      if (el) el.value = String(val);
+      updateWalletPreview();
+    }
+
+    function onWalletInputChanged() {
+      const uid = (document.getElementById('walUserId')?.value || '').trim();
+      const found = (window._loadedUsers || []).find(u => String(u.userId) === uid) || null;
+      window._walletLookupCache = found;
+      updateWalletPreview();
+      if (uid.length >= 6 && !found) {
+        clearTimeout(window._walLookupTimer);
+        window._walLookupTimer = setTimeout(async () => {
+          try {
+            const info = await api('/api/admin/wallet/user/' + encodeURIComponent(uid));
+            if ((document.getElementById('walUserId')?.value || '').trim() === uid) {
+              window._walletLookupCache = info;
+              updateWalletPreview();
+            }
+          } catch (_) {}
+        }, 300);
+      }
+    }
+
+    function updateWalletPreview() {
+      const box = document.getElementById('walLivePreview');
+      const btn = document.getElementById('walApplyBtn');
+      const uid = (document.getElementById('walUserId')?.value || '').trim();
+      const rawAmt = Math.max(0, Math.trunc(Number(document.getElementById('walCoinsAmount')?.value || 0)));
+      const mode = window._walletMode || 'ADD';
+      if (btn) {
+        if (mode === 'ADD') { btn.className = ''; btn.textContent = '➕ Add ' + rawAmt.toLocaleString() + ' Coins'; }
+        else if (mode === 'DEDUCT') { btn.className = 'danger'; btn.textContent = '➖ Deduct ' + rawAmt.toLocaleString() + ' Coins'; }
+        else { btn.className = 'warn'; btn.textContent = '🎯 Set Exact Balance to ' + rawAmt.toLocaleString() + ' Coins'; }
+      }
+      if (!box) return;
+      if (!uid) {
+        box.innerHTML = 'Enter an 8-Digit User ID above (ya All Users tab me ➕ / ➖ Coins click karein) to see live current balance &amp; preview.';
+        return;
+      }
+      const u = (window._loadedUsers || []).find(x => String(x.userId) === uid) || window._walletLookupCache;
+      const curCoins = Number(u?.coins || 0);
+      const curDiamonds = Number(u?.diamonds || 0);
+      const nextCoins = mode === 'ADD' ? (curCoins + rawAmt) : (mode === 'DEDUCT' ? Math.max(0, curCoins - rawAmt) : rawAmt);
+      const label = u?.nickname ? (u.nickname + ' (ID: ' + uid + ')') : ('User ID: ' + uid);
+      box.innerHTML = '<b>' + label + '</b> &nbsp;|&nbsp; Current: <b>🪙 ' + curCoins.toLocaleString() + '</b> &nbsp;•&nbsp; 💎 ' + curDiamonds.toLocaleString() +
+        ' &nbsp;→&nbsp; New Balance: <b style="color:' + (nextCoins >= curCoins ? '#4de8c0' : '#ff8787') + ';">🪙 ' + nextCoins.toLocaleString() + '</b>';
+    }
+
+    function prefillWallet(uid, mode) {
       document.getElementById('walUserId').value = uid;
+      setWalletMode(mode || 'ADD');
+      onWalletInputChanged();
       switchTab('wallet', document.querySelectorAll('.nav-btn')[1]);
     }
 
@@ -3840,11 +3968,13 @@ const EMBEDDED_ADMIN_HTML = `<!DOCTYPE html>
     async function adjustWallet() {
       try {
         const userId = document.getElementById('walUserId').value.trim();
-        const coinsDelta = Number(document.getElementById('walCoinsDelta').value || 0);
-        const diamondsDelta = Number(document.getElementById('walDiamondsDelta').value || 0);
-        const title = document.getElementById('walNote').value.trim();
-        await api('/api/admin/wallet/adjust', 'POST', { userId, coinsDelta, diamondsDelta, title });
-        showToast('Wallet updated for ' + userId + '!');
+        if (!userId) { showToast('Please enter 8-Digit User ID first!', true); return; }
+        const mode = window._walletMode || 'ADD';
+        const coinsAmount = Math.max(0, Math.trunc(Number(document.getElementById('walCoinsAmount').value || 0)));
+        const diamondsDelta = Math.trunc(Number(document.getElementById('walDiamondsDelta').value || 0));
+        const title = document.getElementById('walNote').value.trim() || (mode === 'DEDUCT' ? 'Admin Coin Deduction' : (mode === 'SET' ? 'Admin Balance Update' : 'Admin Coin Bonus'));
+        const res = await api('/api/admin/wallet/adjust', 'POST', { userId, mode, coinsAmount, diamondsDelta, title });
+        showToast('✅ ' + (res.nickname || userId) + ': 🪙 ' + Number(res.previousCoins || 0).toLocaleString() + ' → ' + Number(res.coins || 0).toLocaleString());
         loadAll();
       } catch (e) { showToast(e.message, true); }
     }
@@ -4441,6 +4571,7 @@ app.get('/api/admin/overview', requireAdminAuth, (req, res) => {
     rooms: getLiveRoomsSummary(),
     reports: reports.slice(-50).reverse(),
     feedbacks: feedbacks.slice(-50).reverse(),
+    walletAuditLog: adminWalletAuditLog.slice(-50).reverse(),
   });
 });
 
@@ -4513,48 +4644,134 @@ app.post('/api/admin/devices/reset-slots', requireAdminAuth, (req, res) => {
   res.json({ ok: true, clearedKeys: Array.from(keys) });
 });
 
+const adminWalletAuditLog = [];
+
+app.get('/api/admin/wallet/user/:userId', requireAdminAuth, (req, res) => {
+  const userId = String(req.params.userId || '').trim();
+  if (!userId) return res.status(400).json({ error: 'userId is required' });
+  const u = users.get(userId);
+  const devKeys = Array.from(userKnownDevices.get(userId) || []);
+  const isDevBanned = devKeys.some((k) => bannedDeviceKeys.has(k));
+  res.json({
+    ok: true,
+    found: Boolean(u),
+    userId,
+    nickname: u?.nickname || `User ${userId}`,
+    level: Number(userLevels.get(userId)?.level ?? u?.level ?? 0),
+    isOnline: Boolean(userSockets.get(userId)?.size),
+    isBanned: bannedUserIds.has(userId) || isDevBanned,
+    coins: getOrInitGreedyBalance(userId),
+    diamonds: Number(userDiamonds.get(userId) || 0),
+  });
+});
+
 app.post('/api/admin/wallet/adjust', requireAdminAuth, (req, res) => {
   const userId = String(req.body.userId || '').trim();
-  const coinsDelta = Math.trunc(Number(req.body.coinsDelta || 0));
-  const diamondsDelta = Math.trunc(Number(req.body.diamondsDelta || 0));
-  const title = String(req.body.title || 'Admin Wallet Adjustment').trim();
   if (!userId) return res.status(400).json({ error: 'userId is required' });
 
+  const rawMode = String(req.body.mode || '').trim().toUpperCase();
+  const hasExplicitAmount = req.body.coinsAmount !== undefined && req.body.coinsAmount !== null && req.body.coinsAmount !== '';
+  const coinsAmount = Math.max(0, Math.trunc(Number(req.body.coinsAmount || 0)));
+  const legacyCoinsDelta = Math.trunc(Number(req.body.coinsDelta || 0));
+
+  const diamondsDelta = Math.trunc(Number(req.body.diamondsDelta || 0));
   const curCoins = getOrInitGreedyBalance(userId);
-  const nextCoins = Math.max(0, Math.min(GREEDY_MAX_BALANCE, curCoins + coinsDelta));
+  const curDiamonds = Number(userDiamonds.get(userId) || 0);
+
+  let mode = rawMode;
+  let nextCoins = curCoins;
+  if (mode === 'ADD') {
+    const addVal = hasExplicitAmount ? coinsAmount : Math.abs(legacyCoinsDelta);
+    nextCoins = Math.max(0, Math.min(GREEDY_MAX_BALANCE, curCoins + addVal));
+  } else if (mode === 'DEDUCT') {
+    const subVal = hasExplicitAmount ? coinsAmount : Math.abs(legacyCoinsDelta);
+    nextCoins = Math.max(0, Math.min(GREEDY_MAX_BALANCE, curCoins - subVal));
+  } else if (mode === 'SET') {
+    const setVal = hasExplicitAmount ? coinsAmount : Math.max(0, legacyCoinsDelta);
+    nextCoins = Math.max(0, Math.min(GREEDY_MAX_BALANCE, setVal));
+  } else {
+    // Legacy signed coinsDelta fallback
+    mode = legacyCoinsDelta > 0 ? 'ADD' : (legacyCoinsDelta < 0 ? 'DEDUCT' : 'DELTA');
+    nextCoins = Math.max(0, Math.min(GREEDY_MAX_BALANCE, curCoins + legacyCoinsDelta));
+  }
+
+  const actualCoinsDelta = nextCoins - curCoins;
+  const defaultTitle =
+    mode === 'DEDUCT'
+      ? 'Admin Coin Deduction'
+      : mode === 'SET'
+        ? 'Admin Coin Balance Set'
+        : 'Admin Coin Bonus';
+  const title = String(req.body.title || defaultTitle).trim() || defaultTitle;
+
   greedyUserBalances.set(userId, nextCoins);
-  if (coinsDelta !== 0) {
+  if (actualCoinsDelta !== 0 || mode === 'SET') {
     recordWalletTx(
       userId,
-      coinsDelta > 0 ? 'RECHARGE' : 'COIN_USAGE',
+      actualCoinsDelta >= 0 ? 'RECHARGE' : 'COIN_USAGE',
       title,
-      `${coinsDelta > 0 ? '+' : ''}${coinsDelta.toLocaleString('en-US')} Coins`,
-      coinsDelta > 0
+      `${actualCoinsDelta >= 0 ? '+' : ''}${actualCoinsDelta.toLocaleString('en-US')} Coins`,
+      actualCoinsDelta >= 0
     );
   }
 
-  const curDiamonds = Number(userDiamonds.get(userId) || 0);
   const nextDiamonds = Math.max(0, curDiamonds + diamondsDelta);
+  const actualDiamondsDelta = nextDiamonds - curDiamonds;
   userDiamonds.set(userId, nextDiamonds);
-  if (diamondsDelta !== 0) {
+  if (actualDiamondsDelta !== 0) {
     recordWalletTx(
       userId,
       'DIAMOND_BILLS',
       title,
-      `${diamondsDelta > 0 ? '+' : ''}${diamondsDelta.toLocaleString('en-US')} Diamonds`,
-      diamondsDelta > 0
+      `${actualDiamondsDelta > 0 ? '+' : ''}${actualDiamondsDelta.toLocaleString('en-US')} Diamonds`,
+      actualDiamondsDelta > 0
     );
+  }
+
+  const userObj = users.get(userId);
+  const nickname = userObj?.nickname || `User ${userId}`;
+  adminWalletAuditLog.push({
+    id: `wal_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    userId,
+    nickname,
+    mode,
+    previousCoins: curCoins,
+    nextCoins,
+    coinsDelta: actualCoinsDelta,
+    previousDiamonds: curDiamonds,
+    nextDiamonds,
+    diamondsDelta: actualDiamondsDelta,
+    title,
+    createdAt: Date.now(),
+  });
+  if (adminWalletAuditLog.length > 120) {
+    adminWalletAuditLog.splice(0, adminWalletAuditLog.length - 120);
   }
 
   pushWalletSyncToUser(userId);
   sendToUser(userId, { type: 'WALLET_BALANCE_SYNC', serverBalance: nextCoins });
+  const deltaSummary =
+    actualCoinsDelta !== 0
+      ? `${actualCoinsDelta > 0 ? '+' : ''}${actualCoinsDelta.toLocaleString('en-US')} Coins`
+      : `Balance set to ${nextCoins.toLocaleString('en-US')} Coins`;
   pushSystemNotificationToUser(
     userId,
     'Wallet Updated by Official Admin',
-    `${title}: Coins=${nextCoins.toLocaleString('en-US')}, Diamonds=${nextDiamonds.toLocaleString('en-US')}`
+    `${title} (${deltaSummary}) • New Balance: ${nextCoins.toLocaleString('en-US')} Coins, ${nextDiamonds.toLocaleString('en-US')} Diamonds`
   );
   firestoreStore.markUserDirty(userId);
-  res.json({ ok: true, userId, coins: nextCoins, diamonds: nextDiamonds });
+  res.json({
+    ok: true,
+    userId,
+    nickname,
+    mode,
+    previousCoins: curCoins,
+    coins: nextCoins,
+    coinsDelta: actualCoinsDelta,
+    previousDiamonds: curDiamonds,
+    diamonds: nextDiamonds,
+    diamondsDelta: actualDiamondsDelta,
+  });
 });
 
 app.post('/api/admin/wallet/packs', requireAdminAuth, (req, res) => {
