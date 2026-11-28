@@ -177,6 +177,150 @@ async function uploadMediaToCloudinaryLocal({ buffer, kind = 'video', contentTyp
   };
 }
 const PORT = process.env.PORT || 8080;
+const PUBLIC_BASE_URL = String(
+  process.env.PUBLIC_BASE_URL ||
+    process.env.RENDER_EXTERNAL_URL ||
+    'https://just-fun-voice-qecg.onrender.com'
+)
+  .trim()
+  .replace(/\/+$/, '');
+
+// ============================================================================
+// HIGH-SCALE ENGINE CONFIG (Zero-Cost Concurrency, Backpressure & CDN Caching)
+// ============================================================================
+const SCALE_CONFIG = {
+  MAX_VOICE_BUFFERED_BYTES: Number(process.env.MAX_VOICE_BUFFERED_BYTES || 32 * 1024), // 32 KB
+  MAX_SOFT_BUFFERED_BYTES: Number(process.env.MAX_SOFT_BUFFERED_BYTES || 128 * 1024), // 128 KB
+  MAX_FATAL_BUFFERED_BYTES: Number(process.env.MAX_FATAL_BUFFERED_BYTES || 1024 * 1024), // 1 MB
+  MAX_ACTIVE_USERS_IN_SNAPSHOT: Number(process.env.MAX_ACTIVE_USERS_IN_SNAPSHOT || 60),
+  MAX_ACTIVE_USER_IDS_IN_SNAPSHOT: Number(process.env.MAX_ACTIVE_USER_IDS_IN_SNAPSHOT || 200),
+  MAX_LIVE_ROOMS_PUSH: Number(process.env.MAX_LIVE_ROOMS_PUSH || 80),
+  ROOM_COALESCE_THRESHOLD: Number(process.env.ROOM_COALESCE_THRESHOLD || 15),
+  ROOM_COALESCE_MS: Number(process.env.ROOM_COALESCE_MS || 65),
+  WS_CONTROL_LIMIT_PER_SEC: Number(process.env.WS_CONTROL_LIMIT_PER_SEC || 50),
+  WS_VOICE_LIMIT_PER_SEC: Number(process.env.WS_VOICE_LIMIT_PER_SEC || 140),
+  MEDIA_BINARY_CACHE_MAX: Number(process.env.MEDIA_BINARY_CACHE_MAX || 250),
+};
+
+const scaleMetrics = {
+  startedAtMs: Date.now(),
+  droppedVoiceFrames: 0,
+  droppedLowPriorityPackets: 0,
+  terminatedStalledSockets: 0,
+  rateLimitedMessages: 0,
+  mediaCacheHits: 0,
+  mediaCacheMisses: 0,
+  skippedIdenticalHomeBroadcasts: 0,
+  coalescedRoomBroadcasts: 0,
+};
+
+// Bounded LRU cache for decoded binary avatars/backgrounds served over HTTP + CDN
+const mediaBinaryCache = new Map(); // key -> { buffer, contentType, etag }
+
+function isLargeInlineImage(uri) {
+  if (!uri || typeof uri !== 'string') return false;
+  if (uri.length <= 2048) return false;
+  return (
+    uri.startsWith('base64://') ||
+    uri.startsWith('uri://base64://') ||
+    uri.startsWith('data:image/')
+  );
+}
+
+function shortContentHash(str) {
+  return crypto.createHash('sha1').update(String(str)).digest('hex').slice(0, 10);
+}
+
+function toLightweightMediaUrl(rawUri, kind, ownerId) {
+  if (!rawUri || typeof rawUri !== 'string') return '';
+  if (!isLargeInlineImage(rawUri)) return rawUri;
+  const cleanOwner = String(ownerId || '').trim();
+  if (!cleanOwner) return rawUri;
+  const ver = shortContentHash(rawUri);
+  return `${PUBLIC_BASE_URL}/api/media/${kind}/${encodeURIComponent(cleanOwner)}?v=${ver}`;
+}
+
+function decodeInlineImageToBuffer(rawUri) {
+  if (!rawUri || typeof rawUri !== 'string') return null;
+  let contentType = 'image/jpeg';
+  let b64 = rawUri.trim();
+  if (b64.startsWith('uri://base64://')) {
+    b64 = b64.slice('uri://base64://'.length);
+  } else if (b64.startsWith('base64://')) {
+    b64 = b64.slice('base64://'.length);
+  } else if (b64.startsWith('data:image/')) {
+    const commaIdx = b64.indexOf(',');
+    if (commaIdx < 0) return null;
+    const header = b64.slice(5, commaIdx); // e.g. image/png;base64
+    const mimePart = header.split(';')[0].trim();
+    if (mimePart.startsWith('image/')) contentType = mimePart;
+    b64 = b64.slice(commaIdx + 1);
+  } else {
+    return null;
+  }
+  const cleanB64 = b64.replace(/\s+/g, '');
+  if (!cleanB64) return null;
+  const buffer = Buffer.from(cleanB64, 'base64');
+  if (!buffer || buffer.length === 0) return null;
+  // Detect PNG / WEBP magic bytes if raw base64:// had no mime header
+  if (buffer.length >= 4 && buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47) {
+    contentType = 'image/png';
+  } else if (buffer.length >= 12 && buffer.slice(0, 4).toString('ascii') === 'RIFF' && buffer.slice(8, 12).toString('ascii') === 'WEBP') {
+    contentType = 'image/webp';
+  }
+  return { buffer, contentType };
+}
+
+function getCachedMediaEntry(cacheKey, rawUri) {
+  const existing = mediaBinaryCache.get(cacheKey);
+  if (existing) {
+    // Refresh LRU order
+    mediaBinaryCache.delete(cacheKey);
+    mediaBinaryCache.set(cacheKey, existing);
+    scaleMetrics.mediaCacheHits += 1;
+    return existing;
+  }
+  scaleMetrics.mediaCacheMisses += 1;
+  const decoded = decodeInlineImageToBuffer(rawUri);
+  if (!decoded) return null;
+  const entry = {
+    buffer: decoded.buffer,
+    contentType: decoded.contentType,
+    etag: `"${shortContentHash(rawUri)}"`,
+  };
+  mediaBinaryCache.set(cacheKey, entry);
+  if (mediaBinaryCache.size > SCALE_CONFIG.MEDIA_BINARY_CACHE_MAX) {
+    const oldestKey = mediaBinaryCache.keys().next().value;
+    if (oldestKey) mediaBinaryCache.delete(oldestKey);
+  }
+  return entry;
+}
+
+function sendWithBackpressure(ws, serializedPayload, priority = 'normal') {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+  const buffered = Number(ws.bufferedAmount || 0);
+  if (buffered > SCALE_CONFIG.MAX_FATAL_BUFFERED_BYTES) {
+    scaleMetrics.terminatedStalledSockets += 1;
+    try {
+      ws.terminate();
+    } catch (_) {}
+    return false;
+  }
+  if (priority === 'voice' && buffered > SCALE_CONFIG.MAX_VOICE_BUFFERED_BYTES) {
+    scaleMetrics.droppedVoiceFrames += 1;
+    return false;
+  }
+  if (priority === 'low' && buffered > SCALE_CONFIG.MAX_SOFT_BUFFERED_BYTES) {
+    scaleMetrics.droppedLowPriorityPackets += 1;
+    return false;
+  }
+  try {
+    ws.send(serializedPayload);
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
 
 const app = express();
 app.use(cors());
@@ -1059,7 +1203,7 @@ function buildUserSummary(u, viewerId = '') {
     userId: uid,
     user8DigitId: u.user8DigitId || uid,
     nickname: u.nickname || 'Just Fun User',
-    avatarUri: u.avatarUri || '',
+    avatarUri: toLightweightMediaUrl(u.avatarUri || '', 'avatar', uid),
     gender: u.gender || 'Boy',
     bio: u.bio || "He/she hasn't set a bio yet.",
     birthday: u.birthday || '2004-01-01',
@@ -1068,7 +1212,7 @@ function buildUserSummary(u, viewerId = '') {
     totalCharmPoints: Number(u.totalCharmPoints || 0),
     followersCount: followersSet ? followersSet.size : 0,
     followingCount: followingSet ? followingSet.size : 0,
-    visitorsCount: visitorsArr ? visitorsArr.length : 0,
+    visitorsCount: Math.max(Number(u.totalVisitCount || 0), visitorsArr ? visitorsArr.length : 0),
     isFollowedByMe: viewerFollowingSet ? viewerFollowingSet.has(uid) : false,
     isBlockedByMe: viewerBlockedMap ? viewerBlockedMap.has(uid) : false,
     inRoomId: findUserActiveRoomId(uid),
@@ -1078,7 +1222,7 @@ function buildUserSummary(u, viewerId = '') {
     equippedBubbleId: u.equippedBubbleId || '',
     equippedMicWaveId: u.equippedMicWaveId || '',
     equippedSpecialId: u.equippedSpecialId || '',
-    bgUrl: u.bgUrl || '',
+    bgUrl: toLightweightMediaUrl(u.bgUrl || '', 'bg', uid),
     unlockedMedalIds: Array.isArray(u.unlockedMedalIds) ? u.unlockedMedalIds : [],
     equippedMedalIds: Array.isArray(u.equippedMedalIds) ? u.equippedMedalIds.slice(0, 10) : [],
     medalProgress: u.medalProgress && typeof u.medalProgress === 'object' ? u.medalProgress : {},
@@ -1115,9 +1259,10 @@ function buildSocialSnapshotForUser(userId) {
       totalCharmPoints: Number(profile.totalCharmPoints || 0),
       followersCount: (userFollowers.get(v.userId) || new Set()).size,
       followingCount: (userFollowing.get(v.userId) || new Set()).size,
-      visitorsCount: (userVisitors.get(v.userId) || []).length,
+      visitorsCount: Math.max(Number(profile.totalVisitCount || 0), (userVisitors.get(v.userId) || []).length),
       isFollowedByMe: myFollowSet ? myFollowSet.has(v.userId) : false,
       visitedAt: v.visitedAt,
+      visitCount: Number(v.visitCount || 1),
     };
   });
 
@@ -1188,7 +1333,7 @@ function buildSocialSnapshotForUser(userId) {
     userId: uid,
     followersCount: followers.length,
     followingCount: following.length,
-    visitorsCount: visitors.length,
+    visitorsCount: Math.max(Number(u.totalVisitCount || 0), visitors.length),
     totalCharmPoints: Number(u.totalCharmPoints || 0),
     followerIds,
     followingIds,
@@ -1219,6 +1364,9 @@ function recordProfileVisit(viewerId, targetId) {
     list = [];
     userVisitors.set(tid, list);
   }
+  const existingEntry = list.find((v) => v.userId === vid);
+  const nextVisitorVisitCount = Number(existingEntry?.visitCount || 0) + 1;
+  const nowMs = Date.now();
   const filtered = list.filter((v) => v.userId !== vid);
   filtered.unshift({
     userId: vid,
@@ -1226,9 +1374,33 @@ function recordProfileVisit(viewerId, targetId) {
     avatarUri: viewerProfile.avatarUri || '',
     gender: viewerProfile.gender || 'Boy',
     level: Number(viewerProfile.level || 0),
-    visitedAt: Date.now(),
+    visitedAt: nowMs,
+    visitCount: nextVisitorVisitCount,
   });
   userVisitors.set(tid, filtered.slice(0, 60));
+
+  let targetProfile = users.get(tid);
+  if (!targetProfile) {
+    targetProfile = {
+      userId: tid,
+      user8DigitId: tid,
+      nickname: rooms.get(tid)?.hostName || `User ${tid}`,
+      avatarUri: rooms.get(tid)?.hostAvatarUri || '',
+      totalVisitCount: 0,
+    };
+    users.set(tid, targetProfile);
+  }
+  const prevTotal = Math.max(Number(targetProfile.totalVisitCount || 0), list.length);
+  targetProfile.totalVisitCount = prevTotal + 1;
+
+  sendToUser(tid, {
+    type: 'PROFILE_VISITED',
+    visitorUserId: vid,
+    visitorName: viewerProfile.nickname || `User ${vid}`,
+    visitorAvatarUri: viewerProfile.avatarUri || '',
+    visitedAt: nowMs,
+    visitorsCount: targetProfile.totalVisitCount,
+  });
 }
 
 function searchRoomsAndUsers(rawQuery, viewerId = '') {
@@ -2344,18 +2516,25 @@ function getOrCreateRoom(roomId, init = {}) {
   return room;
 }
 
-function getLiveRoomsSummary() {
+function getLiveRoomsSummary(maxRooms = SCALE_CONFIG.MAX_LIVE_ROOMS_PUSH) {
   const list = [];
   for (const room of rooms.values()) {
     const activeCount = room.activeClients.size;
     if (activeCount > 0) {
-      const hostUser = users.get(room.hostId || room.id) || users.get(room.id);
+      const hostUid = room.hostId || room.id;
+      const hostUser = users.get(hostUid) || users.get(room.id);
       const validRoomDp = room.hostAvatarUri && !String(room.hostAvatarUri).startsWith('res://')
         ? room.hostAvatarUri
         : '';
       const validHostDp = hostUser?.avatarUri && !String(hostUser.avatarUri).startsWith('res://')
         ? hostUser.avatarUri
         : '';
+      const rawHostDp = validRoomDp || validHostDp || '';
+      const previewIds = [];
+      for (const uid of room.activeClients.keys()) {
+        previewIds.push(uid);
+        if (previewIds.length >= 16) break;
+      }
       list.push({
         id: room.id,
         title: room.title,
@@ -2365,15 +2544,18 @@ function getLiveRoomsSummary() {
         onlineCount: activeCount,
         hostId: room.hostId,
         hostName: room.hostName || hostUser?.nickname || 'Host',
-        hostAvatarUri: validRoomDp || validHostDp || '',
+        hostAvatarUri: toLightweightMediaUrl(rawHostDp, 'avatar', hostUid),
         isLive: true,
         isLockedRoom: Boolean(room.roomPassword),
-        activeUserIds: Array.from(room.activeClients.keys()),
-        activeUsers: buildRoomActiveUsers(room).slice(0, 4),
+        activeUserIds: previewIds,
+        activeUsers: buildRoomActiveUsers(room, 4),
       });
     }
   }
   list.sort((a, b) => b.onlineCount - a.onlineCount);
+  if (typeof maxRooms === 'number' && maxRooms > 0 && list.length > maxRooms) {
+    return list.slice(0, maxRooms);
+  }
   return list;
 }
 
@@ -2395,18 +2577,42 @@ function buildContributionsPayload(room) {
   };
 }
 
-function buildRoomActiveUsers(room) {
+function buildRoomActiveUsers(room, limit = SCALE_CONFIG.MAX_ACTIVE_USERS_IN_SNAPSHOT) {
   const list = [];
-  for (const uid of room.activeClients.keys()) {
+  const seen = new Set();
+  const pushUser = (uid) => {
+    if (!uid || seen.has(uid) || !room.activeClients.has(uid)) return;
+    seen.add(uid);
     const u = users.get(uid);
+    const rawAvatar = u?.avatarUri || (uid === room.hostId ? room.hostAvatarUri : '');
     list.push({
       userId: uid,
       nickname: u?.nickname || (uid === room.hostId ? room.hostName : `User ${uid}`),
-      avatarUri: u?.avatarUri || (uid === room.hostId ? room.hostAvatarUri : ''),
+      avatarUri: toLightweightMediaUrl(rawAvatar, 'avatar', uid),
       level: Number(userLevels.get(uid)?.level ?? u?.level ?? 0),
       gender: u?.gender || 'Boy',
       bio: u?.bio || "He/she hasn't set a bio yet.",
     });
+  };
+
+  // Prioritize host, seated speakers, and admins first so huge rooms (1,000+ listeners) always show key people
+  if (room.hostId) pushUser(room.hostId);
+  if (Array.isArray(room.seats)) {
+    for (const s of room.seats) {
+      if (s && s.occupiedUserId) pushUser(s.occupiedUserId);
+      if (list.length >= limit) return list;
+    }
+  }
+  if (Array.isArray(room.adminUsers)) {
+    for (const adm of room.adminUsers) {
+      const admId = typeof adm === 'string' ? adm : adm?.userId;
+      if (admId) pushUser(admId);
+      if (list.length >= limit) return list;
+    }
+  }
+  for (const uid of room.activeClients.keys()) {
+    pushUser(uid);
+    if (list.length >= limit) break;
   }
   return list;
 }
@@ -2449,21 +2655,34 @@ function resolveUserEquippedVehicleEntry(uid) {
 }
 
 function buildRoomSnapshot(room) {
-  const hostFrame = resolveUserEquippedFrameMedia(room.hostId || room.id);
+  const hostUid = room.hostId || room.id;
+  const hostFrame = resolveUserEquippedFrameMedia(hostUid);
   const enrichedSeats = Array.isArray(room.seats)
     ? room.seats.map((seat) => {
         if (!seat || !seat.occupiedUserId) return seat;
         const eq = resolveUserEquippedFrameMedia(seat.occupiedUserId);
-        if (eq.url) {
-          return {
-            ...seat,
-            occupiedFrameUrl: eq.url,
-            occupiedFrameScalePercent: eq.scale,
-          };
-        }
-        return seat;
+        const lightSeatAvatar = toLightweightMediaUrl(
+          seat.occupiedAvatarUri || '',
+          'avatar',
+          seat.occupiedUserId
+        );
+        return {
+          ...seat,
+          occupiedAvatarUri: lightSeatAvatar || seat.occupiedAvatarUri,
+          ...(eq.url
+            ? {
+                occupiedFrameUrl: eq.url,
+                occupiedFrameScalePercent: eq.scale,
+              }
+            : {}),
+        };
       })
     : [];
+  const cappedActiveIds = [];
+  for (const uid of room.activeClients.keys()) {
+    cappedActiveIds.push(uid);
+    if (cappedActiveIds.length >= SCALE_CONFIG.MAX_ACTIVE_USER_IDS_IN_SNAPSHOT) break;
+  }
   return {
     type: 'ROOM_STATE',
     room: {
@@ -2472,7 +2691,7 @@ function buildRoomSnapshot(room) {
       announcement: room.announcement,
       hostId: room.hostId,
       hostName: room.hostName,
-      hostAvatarUri: room.hostAvatarUri,
+      hostAvatarUri: toLightweightMediaUrl(room.hostAvatarUri || '', 'avatar', hostUid),
       hostFrameUrl: hostFrame.url,
       hostFrameScalePercent: hostFrame.scale,
       isHostOnOtherSeat: room.isHostOnOtherSeat,
@@ -2484,8 +2703,8 @@ function buildRoomSnapshot(room) {
       roomTotalCharm: Number(room.roomTotalCharm || 0),
       onlineCount: room.activeClients.size,
       isLive: room.activeClients.size > 0,
-      activeUserIds: Array.from(room.activeClients.keys()),
-      activeUsers: buildRoomActiveUsers(room),
+      activeUserIds: cappedActiveIds,
+      activeUsers: buildRoomActiveUsers(room, SCALE_CONFIG.MAX_ACTIVE_USERS_IN_SNAPSHOT),
       adminUsers: room.adminUsers,
       bannedChatUserIds: room.bannedChatUserIds,
       bannedUsers: room.bannedUsers,
@@ -2496,47 +2715,70 @@ function buildRoomSnapshot(room) {
   };
 }
 
-function safeSend(ws, payloadObj) {
+function safeSend(ws, payloadObj, priority = 'normal') {
   if (ws && ws.readyState === WebSocket.OPEN) {
-    try {
-      ws.send(JSON.stringify(payloadObj));
-    } catch (_) {}
+    sendWithBackpressure(ws, JSON.stringify(payloadObj), priority);
   }
 }
 
-function broadcastToRoom(room, payloadObj, excludeUserId = null) {
+function broadcastToRoom(room, payloadObj, excludeUserId = null, priority = 'normal') {
   const raw = JSON.stringify(payloadObj);
   for (const [uid, clientWs] of room.activeClients.entries()) {
     if (excludeUserId && uid === excludeUserId) continue;
-    if (clientWs && clientWs.readyState === WebSocket.OPEN) {
-      try {
-        clientWs.send(raw);
-      } catch (_) {}
-    }
+    sendWithBackpressure(clientWs, raw, priority);
   }
 }
 
+// Coalesced ROOM_STATE broadcaster: prevents O(N^2) broadcast storms in busy rooms (15+ users)
+const pendingRoomSnapshotTimers = new Map();
+function scheduleRoomSnapshotBroadcast(room) {
+  if (!room || room.activeClients.size === 0) return;
+  if (room.activeClients.size < SCALE_CONFIG.ROOM_COALESCE_THRESHOLD) {
+    broadcastToRoom(room, buildRoomSnapshot(room));
+    return;
+  }
+  if (pendingRoomSnapshotTimers.has(room.id)) {
+    scaleMetrics.coalescedRoomBroadcasts += 1;
+    return;
+  }
+  const timer = setTimeout(() => {
+    pendingRoomSnapshotTimers.delete(room.id);
+    if (room.activeClients.size > 0) {
+      broadcastToRoom(room, buildRoomSnapshot(room));
+    }
+  }, SCALE_CONFIG.ROOM_COALESCE_MS);
+  pendingRoomSnapshotTimers.set(room.id, timer);
+}
+
 let homeLiveRoomsTimer = null;
+let lastHomeLiveRoomsHash = '';
 function broadcastLiveRoomsToHome() {
   if (homeLiveRoomsTimer) return;
+  const totalClients = typeof wss !== 'undefined' && wss?.clients ? wss.clients.size : homeSubscribers.size;
+  const adaptiveDelayMs = totalClients > 2000 ? 2200 : totalClients > 300 ? 900 : 200;
   homeLiveRoomsTimer = setTimeout(() => {
     homeLiveRoomsTimer = null;
     if (homeSubscribers.size === 0) return;
+    const summary = getLiveRoomsSummary(SCALE_CONFIG.MAX_LIVE_ROOMS_PUSH);
+    const summaryHash = shortContentHash(JSON.stringify(summary));
+    if (summaryHash === lastHomeLiveRoomsHash) {
+      scaleMetrics.skippedIdenticalHomeBroadcasts += 1;
+      return;
+    }
+    lastHomeLiveRoomsHash = summaryHash;
     const payload = JSON.stringify({
       type: 'LIVE_ROOMS_UPDATE',
       serverNowMs: Date.now(),
-      rooms: getLiveRoomsSummary(),
+      rooms: summary,
     });
     for (const clientWs of homeSubscribers) {
       if (clientWs.readyState === WebSocket.OPEN) {
-        try {
-          clientWs.send(payload);
-        } catch (_) {}
+        sendWithBackpressure(clientWs, payload, 'low');
       } else {
         homeSubscribers.delete(clientWs);
       }
     }
-  }, 180);
+  }, adaptiveDelayMs);
 }
 
 function removeUserFromRoom(ws, roomId, userId) {
@@ -2572,7 +2814,7 @@ function removeUserFromRoom(ws, roomId, userId) {
   });
 
   if (room.activeClients.size > 0) {
-    broadcastToRoom(room, buildRoomSnapshot(room));
+    scheduleRoomSnapshotBroadcast(room);
     broadcastToRoom(room, {
       type: 'WEBRTC_SIGNAL',
       roomId: room.id,
@@ -2587,9 +2829,9 @@ function removeUserFromRoom(ws, roomId, userId) {
   broadcastLiveRoomsToHome();
 }
 
-// HTTP Health & Metrics Routes
+// HTTP Health, CDN-Cached Media & High-Scale Pagination Routes
 app.get('/', (req, res) => {
-  const liveRooms = getLiveRoomsSummary();
+  const liveRooms = getLiveRoomsSummary(SCALE_CONFIG.MAX_LIVE_ROOMS_PUSH);
   res.json({
     service: 'JustFun Real-Time Voice & Social Backend',
     status: 'ONLINE',
@@ -2605,8 +2847,95 @@ app.get('/health', (req, res) => {
   res.status(200).send('OK');
 });
 
+// CDN-cacheable binary media endpoint (replaces 150KB base64 WebSocket payloads with 7-day cached HTTP images)
+app.get('/api/media/:kind/:userId', (req, res) => {
+  const kind = String(req.params.kind || '').toLowerCase();
+  const uid = String(req.params.userId || '').trim();
+  if ((kind !== 'avatar' && kind !== 'bg') || !uid || uid.length > 64) {
+    return res.status(400).send('Invalid media request');
+  }
+  const userObj = users.get(uid);
+  const roomObj = rooms.get(uid);
+  let rawUri = '';
+  if (kind === 'avatar') {
+    rawUri =
+      (userObj && isLargeInlineImage(userObj.avatarUri) ? userObj.avatarUri : '') ||
+      (roomObj && isLargeInlineImage(roomObj.hostAvatarUri) ? roomObj.hostAvatarUri : '');
+  } else {
+    rawUri = userObj && isLargeInlineImage(userObj.bgUrl) ? userObj.bgUrl : '';
+  }
+  if (!rawUri) {
+    return res.status(404).send('Media not found');
+  }
+  const cacheKey = `${kind}:${uid}:${shortContentHash(rawUri)}`;
+  const entry = getCachedMediaEntry(cacheKey, rawUri);
+  if (!entry) {
+    return res.status(404).send('Invalid image payload');
+  }
+  res.setHeader('Content-Type', entry.contentType);
+  res.setHeader('ETag', entry.etag);
+  res.setHeader('Cache-Control', 'public, max-age=604800, immutable');
+  if (req.headers['if-none-match'] === entry.etag) {
+    return res.status(304).end();
+  }
+  return res.status(200).send(entry.buffer);
+});
+
 app.get('/api/rooms/live', (req, res) => {
-  res.json({ rooms: getLiveRoomsSummary() });
+  res.json({ rooms: getLiveRoomsSummary(SCALE_CONFIG.MAX_LIVE_ROOMS_PUSH) });
+});
+
+// Paginated rooms endpoint for 10,000+ rooms scale
+app.get('/api/rooms', (req, res) => {
+  const page = Math.max(1, Math.min(500, parseInt(String(req.query.page || '1'), 10) || 1));
+  const limit = Math.max(1, Math.min(100, parseInt(String(req.query.limit || '40'), 10) || 40));
+  const q = String(req.query.q || '').trim().toLowerCase();
+  let allLive = getLiveRoomsSummary(0);
+  if (q) {
+    allLive = allLive.filter(
+      (r) =>
+        String(r.id || '').toLowerCase().includes(q) ||
+        String(r.title || '').toLowerCase().includes(q) ||
+        String(r.hostName || '').toLowerCase().includes(q)
+    );
+  }
+  const total = allLive.length;
+  const start = (page - 1) * limit;
+  res.json({
+    page,
+    limit,
+    total,
+    hasMore: start + limit < total,
+    rooms: allLive.slice(start, start + limit),
+  });
+});
+
+app.get('/api/scale-stats', (req, res) => {
+  const mem = process.memoryUsage();
+  let totalRoomParticipants = 0;
+  let liveRoomsCount = 0;
+  for (const r of rooms.values()) {
+    if (r.activeClients.size > 0) {
+      liveRoomsCount += 1;
+      totalRoomParticipants += r.activeClients.size;
+    }
+  }
+  res.json({
+    status: 'OK',
+    uptimeSeconds: Math.floor(process.uptime()),
+    activeWebSockets: typeof wss !== 'undefined' && wss?.clients ? wss.clients.size : 0,
+    homeSubscribers: homeSubscribers.size,
+    liveRoomsCount,
+    totalRoomParticipants,
+    registeredUsers: users.size,
+    memoryMB: {
+      rss: Math.round(mem.rss / (1024 * 1024)),
+      heapUsed: Math.round(mem.heapUsed / (1024 * 1024)),
+      heapTotal: Math.round(mem.heapTotal / (1024 * 1024)),
+    },
+    mediaBinaryCacheSize: mediaBinaryCache.size,
+    metrics: scaleMetrics,
+  });
 });
 
 app.get('/api/users', (req, res) => {
@@ -4210,30 +4539,42 @@ app.post('/api/admin/cloudinary/sign', requireAdminAuth, (req, res) => {
   }
 });
 
+const handleAdminStorageRawUpload = async (req, res) => {
+  try {
+    const kind = String(req.query.kind || 'video').toLowerCase() === 'icon' ? 'icon' : 'video';
+    const buffer = req.body;
+    if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
+      return res.status(400).json({ error: 'Empty file upload body' });
+    }
+    const isVideo = kind === 'video';
+    const rawHeaderMime = String(req.headers['x-file-mime'] || req.headers['content-type'] || '').split(';')[0].trim();
+    const contentType =
+      rawHeaderMime && rawHeaderMime !== 'application/octet-stream'
+        ? rawHeaderMime
+        : (isVideo ? 'video/mp4' : 'image/png');
+    const uploaded = await uploadMediaToCloudinaryLocal({
+      buffer,
+      kind,
+      contentType,
+    });
+    res.json({ ok: true, url: uploaded.downloadUrl || uploaded.url, ...uploaded });
+  } catch (err) {
+    console.error('[AdminCloudinaryUpload]', err);
+    res.status(500).json({ error: err.message || 'Cloudinary upload failed' });
+  }
+};
+
 app.put(
   '/api/admin/storage/upload',
   requireAdminAuth,
-  express.raw({ type: ['video/mp4', 'image/*', 'application/octet-stream'], limit: '65mb' }),
-  async (req, res) => {
-    try {
-      const kind = String(req.query.kind || 'video').toLowerCase() === 'icon' ? 'icon' : 'video';
-      const buffer = req.body;
-      if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
-        return res.status(400).json({ error: 'Empty file upload body' });
-      }
-      const isVideo = kind === 'video';
-      const contentType = isVideo ? 'video/mp4' : (req.headers['content-type'] || 'image/png');
-      const uploaded = await uploadMediaToCloudinaryLocal({
-        buffer,
-        kind,
-        contentType,
-      });
-      res.json({ ok: true, ...uploaded });
-    } catch (err) {
-      console.error('[AdminCloudinaryUpload]', err);
-      res.status(500).json({ error: err.message || 'Cloudinary upload failed' });
-    }
-  }
+  express.raw({ type: '*/*', limit: '85mb' }),
+  handleAdminStorageRawUpload
+);
+app.post(
+  '/api/admin/storage/upload',
+  requireAdminAuth,
+  express.raw({ type: '*/*', limit: '85mb' }),
+  handleAdminStorageRawUpload
 );
 
 app.post('/api/admin/gifts/upload-save', requireAdminAuth, async (req, res) => {
@@ -4661,19 +5002,54 @@ const pingInterval = setInterval(() => {
   }
 }, 15000);
 
+// Periodic memory hygiene (every 5 min) so server stays lean 24x7 under massive churn
+const memoryHygieneInterval = setInterval(() => {
+  for (const [uid, sockSet] of userSockets.entries()) {
+    for (const s of sockSet) {
+      if (!s || s.readyState !== WebSocket.OPEN) sockSet.delete(s);
+    }
+    if (sockSet.size === 0) userSockets.delete(uid);
+  }
+  for (const s of homeSubscribers) {
+    if (!s || s.readyState !== WebSocket.OPEN) homeSubscribers.delete(s);
+  }
+  for (const room of rooms.values()) {
+    if (Array.isArray(room.messages) && room.messages.length > 120) {
+      room.messages = room.messages.slice(-80);
+    }
+    for (const [uid, clientWs] of room.activeClients.entries()) {
+      if (!clientWs || clientWs.readyState !== WebSocket.OPEN) {
+        room.activeClients.delete(uid);
+      }
+    }
+  }
+  if (feedbacks.length > 500) {
+    feedbacks.splice(0, feedbacks.length - 500);
+  }
+}, 5 * 60 * 1000);
+
 wss.on('close', () => {
   clearInterval(pingInterval);
+  clearInterval(memoryHygieneInterval);
 });
 
 wss.on('connection', (ws, req) => {
   const forwarded = String(req?.headers?.['x-forwarded-for'] || '').split(',')[0].trim();
   const clientIp = forwarded || String(req?.socket?.remoteAddress || '').replace('::ffff:', '').trim();
-  const meta = { userId: '', roomId: '', missedPings: 0, clientIp };
+  const meta = {
+    userId: '',
+    roomId: '',
+    missedPings: 0,
+    clientIp,
+    rateWindowMs: Date.now(),
+    controlCount: 0,
+    voiceCount: 0,
+  };
   clientMeta.set(ws, meta);
   homeSubscribers.add(ws);
 
   // Immediately push live rooms list + authoritative dynamic catalogs on connect
-  safeSend(ws, { type: 'LIVE_ROOMS_UPDATE', serverNowMs: Date.now(), rooms: getLiveRoomsSummary() });
+  safeSend(ws, { type: 'LIVE_ROOMS_UPDATE', serverNowMs: Date.now(), rooms: getLiveRoomsSummary(SCALE_CONFIG.MAX_LIVE_ROOMS_PUSH) }, 'low');
   safeSend(ws, buildDynamicCatalogPayload());
   globalRocketBroadcast?.pushActiveBroadcasts(ws);
 
@@ -4690,6 +5066,27 @@ wss.on('connection', (ws, req) => {
       return;
     }
     if (!msg || typeof msg.type !== 'string') return;
+
+    // Lightweight per-socket anti-flood rate limiter (exempts PING; higher budget for real-time voice)
+    const nowMs = Date.now();
+    if (nowMs - meta.rateWindowMs >= 1000) {
+      meta.rateWindowMs = nowMs;
+      meta.controlCount = 0;
+      meta.voiceCount = 0;
+    }
+    if (msg.type === 'VOICE_FRAME') {
+      meta.voiceCount += 1;
+      if (meta.voiceCount > SCALE_CONFIG.WS_VOICE_LIMIT_PER_SEC) {
+        scaleMetrics.rateLimitedMessages += 1;
+        return;
+      }
+    } else if (msg.type !== 'PING' && msg.type !== 'WEBRTC_SIGNAL') {
+      meta.controlCount += 1;
+      if (meta.controlCount > SCALE_CONFIG.WS_CONTROL_LIMIT_PER_SEC) {
+        scaleMetrics.rateLimitedMessages += 1;
+        return;
+      }
+    }
 
     switch (msg.type) {
       case 'PING': {
@@ -4802,13 +5199,24 @@ wss.on('connection', (ws, req) => {
         const mergedPhotos = Array.isArray(profile.photos) && profile.photos.length > 0
           ? profile.photos.slice(0, 4)
           : (Array.isArray(existing.photos) ? existing.photos.slice(0, 4) : []);
+        const incomingAvatar = profile.avatarUri !== undefined ? String(profile.avatarUri || '') : undefined;
+        const safeAvatarUri =
+          incomingAvatar !== undefined && incomingAvatar !== '' && !incomingAvatar.includes('/api/media/')
+            ? incomingAvatar
+            : (existing.avatarUri || incomingAvatar || '');
+        const incomingBg = profile.bgUrl !== undefined ? String(profile.bgUrl || '') : undefined;
+        const safeBgUrl =
+          incomingBg !== undefined && incomingBg !== '' && !incomingBg.includes('/api/media/')
+            ? incomingBg
+            : (existing.bgUrl || '');
         const merged = {
           ...existing,
           ...profile,
           userId: uid,
           user8DigitId: uid,
           accountUid,
-          bgUrl: profile.bgUrl !== undefined && profile.bgUrl !== '' ? profile.bgUrl : (existing.bgUrl || ''),
+          avatarUri: safeAvatarUri,
+          bgUrl: safeBgUrl,
           photos: mergedPhotos,
           unlockedMedalIds: mergedUnlockedMedals,
           equippedMedalIds: mergedEquippedMedals,
@@ -5789,11 +6197,11 @@ wss.on('connection', (ws, req) => {
         if (announcement) room.announcement = announcement;
         if (hostId) room.hostId = hostId;
         if (hostName) room.hostName = hostName;
-        if (hostAvatarUri) room.hostAvatarUri = hostAvatarUri;
+        if (hostAvatarUri && !String(hostAvatarUri).includes('/api/media/')) room.hostAvatarUri = hostAvatarUri;
         if (roomPassword !== undefined) room.roomPassword = String(roomPassword || '');
         room.updatedAt = Date.now();
         firestoreStore.markRoomDirty(room.id);
-        broadcastToRoom(room, buildRoomSnapshot(room));
+        scheduleRoomSnapshotBroadcast(room);
         broadcastLiveRoomsToHome();
         break;
       }
@@ -5824,9 +6232,14 @@ wss.on('connection', (ws, req) => {
           hostAvatarUri,
         });
 
-        for (const [otherId, otherRoom] of rooms.entries()) {
-          if (otherId !== roomId && otherRoom.activeClients.has(userId)) {
-            removeUserFromRoom(otherRoom.activeClients.get(userId), otherId, userId);
+        // O(1) cleanup of any previous room held by other sockets of this same user (avoids scanning all rooms)
+        const existingUserSockets = userSockets.get(String(userId));
+        if (existingUserSockets) {
+          for (const otherWs of existingUserSockets) {
+            const otherMeta = clientMeta.get(otherWs);
+            if (otherMeta && otherMeta.roomId && otherMeta.roomId !== roomId) {
+              removeUserFromRoom(otherWs, otherMeta.roomId, userId);
+            }
           }
         }
 
@@ -5835,7 +6248,9 @@ wss.on('connection', (ws, req) => {
           if (announcement) room.announcement = announcement;
           room.hostId = userId;
           if (hostName) room.hostName = hostName;
-          if (hostAvatarUri) room.hostAvatarUri = hostAvatarUri;
+          if (hostAvatarUri && !String(hostAvatarUri).includes('/api/media/')) {
+            room.hostAvatarUri = hostAvatarUri;
+          }
         }
 
         const wasAlreadyInRoom = room.activeClients.has(userId);
@@ -5851,7 +6266,13 @@ wss.on('connection', (ws, req) => {
           });
         }
 
-        broadcastToRoom(room, buildRoomSnapshot(room));
+        // Send immediate snapshot to the joining user; coalesce fan-out to other room members in large rooms
+        if (room.activeClients.size >= SCALE_CONFIG.ROOM_COALESCE_THRESHOLD) {
+          safeSend(ws, buildRoomSnapshot(room));
+          scheduleRoomSnapshotBroadcast(room);
+        } else {
+          broadcastToRoom(room, buildRoomSnapshot(room));
+        }
         safeSend(ws, buildContributionsPayload(room));
         globalRocketBroadcast?.pushActiveBroadcasts(ws);
         broadcastLiveRoomsToHome();
@@ -5862,12 +6283,13 @@ wss.on('connection', (ws, req) => {
           const eqEntry = resolveUserEquippedVehicleEntry(userId);
           if (eqEntry) {
             const uProfile = users.get(String(userId));
+            const rawEntryAvatar = String(uProfile?.avatarUri || hostAvatarUri || '');
             broadcastToRoom(room, {
               type: 'ROOM_ENTRY_EFFECT',
               roomId: String(roomId),
               userId: String(userId),
               userName: String(uProfile?.nickname || hostName || `User ${userId}`),
-              userAvatarUri: String(uProfile?.avatarUri || hostAvatarUri || ''),
+              userAvatarUri: toLightweightMediaUrl(rawEntryAvatar, 'avatar', userId),
               userLevel: Number(uProfile?.level || 0),
               ...eqEntry,
               ts: Date.now(),
@@ -6057,14 +6479,10 @@ wss.on('connection', (ws, req) => {
           for (const targetId of targetPeerIds) {
             if (targetId === senderId) continue;
             const targetWs = room.activeClients.get(targetId);
-            if (targetWs && targetWs.readyState === WebSocket.OPEN) {
-              try {
-                targetWs.send(raw);
-              } catch (_) {}
-            }
+            sendWithBackpressure(targetWs, raw, 'voice');
           }
         } else {
-          broadcastToRoom(room, msg, senderId || meta.userId);
+          broadcastToRoom(room, msg, senderId || meta.userId, 'voice');
         }
         break;
       }
