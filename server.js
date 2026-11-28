@@ -5377,8 +5377,11 @@ wss.on('connection', (ws, req) => {
         const viewerUserId = String(msg.viewerUserId || meta.userId || '');
         const targetUserId = String(msg.targetUserId || '');
         if (!targetUserId) break;
-        recordProfileVisit(viewerUserId, targetUserId);
-        firestoreStore.markUserDirty(targetUserId);
+        const shouldRecordVisit = msg.recordVisit !== false;
+        if (shouldRecordVisit) {
+          recordProfileVisit(viewerUserId, targetUserId);
+          firestoreStore.markUserDirty(targetUserId);
+        }
         const target = users.get(targetUserId) || {
           userId: targetUserId,
           user8DigitId: targetUserId,
@@ -5389,7 +5392,9 @@ wss.on('connection', (ws, req) => {
           type: 'USER_PROFILE_DETAIL',
           profile: buildUserSummary(target, viewerUserId),
         });
-        pushSocialSyncToUser(targetUserId);
+        if (shouldRecordVisit) {
+          pushSocialSyncToUser(targetUserId);
+        }
         break;
       }
 
@@ -5549,6 +5554,86 @@ wss.on('connection', (ws, req) => {
         const msgType = String(msg.msgType || 'TEXT');
         const hasMedia = Boolean(msg.audioBase64 || msg.imageBase64 || msg.giftName);
         if (!fromUserId || !toUserId || (!text.trim() && !hasMedia)) break;
+
+        // Server-side DM Content Safety Filter (blocks profanity/gali-galoch & other app names/links/numbers)
+        if (toUserId !== '10000' && text.trim() && msgType === 'TEXT') {
+          const rawLower = text.replace(/[\u200B-\u200D\uFEFF]/g, '').toLowerCase();
+          const leet = rawLower
+            .replace(/[@4]/g, 'a')
+            .replace(/3/g, 'e')
+            .replace(/[1!]/g, 'i')
+            .replace(/0/g, 'o')
+            .replace(/[$5]/g, 's')
+            .replace(/7/g, 't')
+            .replace(/[*_.\-/]/g, ' ');
+          const tokens = leet.split(/[^a-z0-9\u0900-\u097F]+/).filter(Boolean);
+          const compact = tokens.join('');
+          const collapseSingle = (s) => s.replace(/(.)\1+/g, '$1');
+          const compactSingle = collapseSingle(compact);
+
+          const profanityWords = new Set(['mc', 'bc', 'bkl', 'mkc', 'bsdk', 'bhsdk', 'tmkc', 'fk', 'fuk', 'fck', 'sex', 'sexy', 'ass', 'cum', 'hoe', 'saala', 'sala', 'sale', 'saale', 'tatti']);
+          const profanitySubs = [
+            'madarchod', 'maderchod', 'bhenchod', 'behenchod', 'bahinchod', 'bhosdike', 'bhosdi', 'bhosda', 'bsdk', 'bhsdk',
+            'chutiya', 'chutiye', 'chutya', 'gandu', 'gaandu', 'gaand', 'randi', 'harami', 'haramkhor', 'kamina', 'kamine',
+            'kuttiya', 'kutta', 'kutte', 'chinal', 'chinaal', 'bhadwa', 'bhadwe', 'lauda', 'lawda', 'lavda', 'loda', 'lodu', 'lund',
+            'chodu', 'chodna', 'choda', 'chudai', 'choot', 'chut', 'jhatu', 'jhant', 'hijda', 'hijra', 'chakka', 'suwar', 'suar', 'dalla',
+            'terimaa', 'teribehen', 'makichut', 'bhenkelode', 'nanga', 'nangi', 'nudes', 'nude',
+            'motherfucker', 'mofo', 'fuck', 'fucking', 'fucker', 'bitch', 'asshole', 'bastard', 'bullshit',
+            'cunt', 'dick', 'cock', 'pussy', 'slut', 'whore', 'boobs', 'porn', 'xvideos', 'xnxx', 'xxx', 'horny', 'rape',
+            'मादरचोद', 'बहनचोद', 'भोसड़ी', 'भोसडी', 'चूतिया', 'चूत', 'गांडू', 'रंडी', 'लंड', 'लौड़ा', 'हरामी', 'कमीना', 'चोद', 'भड़वा',
+          ];
+          const appWords = new Set(['wp', 'wa', 'ig', 'fb', 'tg', 'yt', 'snap', 'imo', 'moj', 'josh', 'frnd', 'tele', 'messenger']);
+          const appSubs = [
+            'whatsapp', 'watsapp', 'whatsap', 'whtsapp', 'telegram', 'teligram', 'instagram', 'instagrm', 'insta',
+            'snapchat', 'facebook', 'sharechat', 'youtube', 'tiktok', 'yalla', 'bigo', 'helloyo', 'chamet',
+            'olaparty', 'poppo', 'masti', 'hago', 'tango', 'likee', 'wechat', 'viber', 'skype', 'discord',
+            'clubhouse', 'tinder', 'bumble', 'hinge', 'omegle', 'azar', 'eloelo', 'elochat', 'sugo', 'soulchill',
+            'weplay', 'starmaker', 'smule', 'chingari', 'roposo', 'uplive', 'kumu', 'kwai', 'twitter', 'threads',
+            'व्हाट्सएप', 'व्हाट्सऐप', 'टेलीग्राम', 'इंस्टाग्राम', 'इंस्टा', 'स्नैपचैट', 'फेसबुक', 'यूट्यूब', 'टिकटॉक', 'मस्ती',
+          ];
+          const hasProfanity =
+            tokens.some((t) => profanityWords.has(t) || profanityWords.has(collapseSingle(t))) ||
+            profanitySubs.some((w) =>
+              /[\u0900-\u097F]/.test(w)
+                ? rawLower.includes(w)
+                : w.length <= 4
+                  ? tokens.some((t) => t === w || t.startsWith(w) || collapseSingle(t) === collapseSingle(w))
+                  : compact.includes(w) || compactSingle.includes(collapseSingle(w))
+            );
+          if (hasProfanity) {
+            safeSend(ws, {
+              type: 'DM_REJECTED',
+              peerUserId: toUserId,
+              reason: 'PROFANITY_BLOCKED',
+              rejectedMessageId: String(msg.id || ''),
+              message: '⚠️ DM mein gali-galoch ya galat bhasha bhejna strictly mana hai!',
+            });
+            break;
+          }
+          const hasLinkOrPhone =
+            /(https?:\/\/|www\.|t\.me\/|wa\.me\/|bit\.ly\/|youtu\.be\/|discord\.gg\/|[a-z0-9-]+\.(com|in|net|org|co|me|xyz|app|live)(\/|$|\s))/i.test(rawLower) ||
+            /(?<!\d)(\+?91[\s-]?)?[6-9]\d{9}(?!\d)/.test(rawLower);
+          const hasOtherApp =
+            hasLinkOrPhone ||
+            tokens.some((t) => appWords.has(t) || appWords.has(collapseSingle(t))) ||
+            appSubs.some((a) =>
+              /[\u0900-\u097F]/.test(a)
+                ? rawLower.includes(a)
+                : a.length <= 4
+                  ? tokens.some((t) => t === a || collapseSingle(t) === collapseSingle(a))
+                  : compact.includes(a) || compactSingle.includes(collapseSingle(a))
+            );
+          if (hasOtherApp) {
+            safeSend(ws, {
+              type: 'DM_REJECTED',
+              peerUserId: toUserId,
+              reason: 'OTHER_APP_BLOCKED',
+              rejectedMessageId: String(msg.id || ''),
+              message: '⚠️ DM mein dusre app ka naam (WhatsApp/Insta/Telegram etc.), link ya number share karna mana hai!',
+            });
+            break;
+          }
+        }
 
         const threadKey = getThreadKey(fromUserId, toUserId);
         let thread = dmThreads.get(threadKey);
