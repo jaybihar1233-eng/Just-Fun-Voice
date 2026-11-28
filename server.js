@@ -1227,8 +1227,16 @@ function buildUserSummary(u, viewerId = '') {
     equippedMicWaveId: u.equippedMicWaveId || '',
     equippedSpecialId: u.equippedSpecialId || '',
     bgUrl: toLightweightMediaUrl(u.bgUrl || '', 'bg', uid),
-    unlockedMedalIds: Array.isArray(u.unlockedMedalIds) ? u.unlockedMedalIds : [],
-    equippedMedalIds: Array.isArray(u.equippedMedalIds) ? u.equippedMedalIds.slice(0, 10) : [],
+    unlockedMedalIds: (Array.isArray(u.unlockedMedalIds) ? u.unlockedMedalIds : []).filter((mid) => {
+      const m = DYNAMIC_MEDALS_CATALOG.get(String(mid || '').trim());
+      return Boolean(m && m.active !== false);
+    }),
+    equippedMedalIds: (Array.isArray(u.equippedMedalIds) ? u.equippedMedalIds : [])
+      .filter((mid) => {
+        const m = DYNAMIC_MEDALS_CATALOG.get(String(mid || '').trim());
+        return Boolean(m && m.active !== false);
+      })
+      .slice(0, 10),
     medalProgress: u.medalProgress && typeof u.medalProgress === 'object' ? u.medalProgress : {},
     receivedGifts: Array.isArray(u.receivedGifts) ? u.receivedGifts : [],
     photos: Array.isArray(u.photos) ? u.photos.slice(0, 4) : [],
@@ -5231,15 +5239,23 @@ wss.on('connection', (ws, req) => {
 
         const existing = users.get(uid) || {};
         const srvLevelState = userLevels.get(uid);
+        const isActiveCatalogMedal = (mid) => {
+          const m = DYNAMIC_MEDALS_CATALOG.get(String(mid || '').trim());
+          return Boolean(m && m.active !== false);
+        };
         const mergedUnlockedMedals = Array.from(
           new Set([
             ...(Array.isArray(existing.unlockedMedalIds) ? existing.unlockedMedalIds : []),
             ...(Array.isArray(profile.unlockedMedalIds) ? profile.unlockedMedalIds : []),
-          ])
+          ].filter(isActiveCatalogMedal))
         );
-        const mergedEquippedMedals = Array.isArray(profile.equippedMedalIds) && profile.equippedMedalIds.length > 0
-          ? profile.equippedMedalIds.slice(0, 10)
-          : (Array.isArray(existing.equippedMedalIds) ? existing.equippedMedalIds.slice(0, 10) : []);
+        const unlockedMedalSet = new Set(mergedUnlockedMedals);
+        const rawEquippedSource = Array.isArray(existing.equippedMedalIds)
+          ? existing.equippedMedalIds
+          : (Array.isArray(profile.equippedMedalIds) ? profile.equippedMedalIds : []);
+        const mergedEquippedMedals = rawEquippedSource
+          .filter((mid) => isActiveCatalogMedal(mid) && unlockedMedalSet.has(mid))
+          .slice(0, 10);
         const mergedPhotos = Array.isArray(profile.photos) && profile.photos.length > 0
           ? profile.photos.slice(0, 4)
           : (Array.isArray(existing.photos) ? existing.photos.slice(0, 4) : []);
