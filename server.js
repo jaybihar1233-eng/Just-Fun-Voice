@@ -351,6 +351,10 @@ const userSockets = new Map();
 const userFollowers = new Map();
 // userFollowing: Map<userId, Set<targetUserId>>
 const userFollowing = new Map();
+// userEverFollowedBy: Map<targetUserId, Set<followerUserId>> (prevents duplicate red-badge spam on repeated follow/unfollow)
+const userEverFollowedBy = new Map();
+// userEverVisitedBy: Map<targetUserId, Set<visitorUserId>> (prevents duplicate visit counts & red-badge spam from same user)
+const userEverVisitedBy = new Map();
 // userVisitors: Map<userId, Array<{ userId, nickname, avatarUri, gender, level, visitedAt }>>
 const userVisitors = new Map();
 // dmThreads: Map<threadKey, Array<DmMessage>> where threadKey = [u1, u2].sort().join('_')
@@ -1212,7 +1216,7 @@ function buildUserSummary(u, viewerId = '') {
     totalCharmPoints: Number(u.totalCharmPoints || 0),
     followersCount: followersSet ? followersSet.size : 0,
     followingCount: followingSet ? followingSet.size : 0,
-    visitorsCount: Math.max(Number(u.totalVisitCount || 0), visitorsArr ? visitorsArr.length : 0),
+    visitorsCount: Math.max((userEverVisitedBy.get(uid)?.size || 0), visitorsArr ? visitorsArr.length : 0),
     isFollowedByMe: viewerFollowingSet ? viewerFollowingSet.has(uid) : false,
     isBlockedByMe: viewerBlockedMap ? viewerBlockedMap.has(uid) : false,
     inRoomId: findUserActiveRoomId(uid),
@@ -1259,7 +1263,7 @@ function buildSocialSnapshotForUser(userId) {
       totalCharmPoints: Number(profile.totalCharmPoints || 0),
       followersCount: (userFollowers.get(v.userId) || new Set()).size,
       followingCount: (userFollowing.get(v.userId) || new Set()).size,
-      visitorsCount: Math.max(Number(profile.totalVisitCount || 0), (userVisitors.get(v.userId) || []).length),
+      visitorsCount: Math.max((userEverVisitedBy.get(v.userId)?.size || 0), (userVisitors.get(v.userId) || []).length),
       isFollowedByMe: myFollowSet ? myFollowSet.has(v.userId) : false,
       visitedAt: v.visitedAt,
       visitCount: Number(v.visitCount || 1),
@@ -1333,7 +1337,7 @@ function buildSocialSnapshotForUser(userId) {
     userId: uid,
     followersCount: followers.length,
     followingCount: following.length,
-    visitorsCount: Math.max(Number(u.totalVisitCount || 0), visitors.length),
+    visitorsCount: Math.max((userEverVisitedBy.get(uid)?.size || 0), visitors.length),
     totalCharmPoints: Number(u.totalCharmPoints || 0),
     followerIds,
     followingIds,
@@ -1364,20 +1368,24 @@ function recordProfileVisit(viewerId, targetId) {
     list = [];
     userVisitors.set(tid, list);
   }
+  const everSet = getOrCreateSet(userEverVisitedBy, tid);
   const existingEntry = list.find((v) => v.userId === vid);
-  const nextVisitorVisitCount = Number(existingEntry?.visitCount || 0) + 1;
+  const isNewUniqueVisitor = !everSet.has(vid) && !existingEntry;
+  everSet.add(vid);
+
   const nowMs = Date.now();
   const filtered = list.filter((v) => v.userId !== vid);
   filtered.unshift({
     userId: vid,
     nickname: viewerProfile.nickname || `User ${vid}`,
-    avatarUri: viewerProfile.avatarUri || '',
+    avatarUri: toLightweightMediaUrl(viewerProfile.avatarUri || '', 'avatar', vid),
     gender: viewerProfile.gender || 'Boy',
     level: Number(viewerProfile.level || 0),
     visitedAt: nowMs,
-    visitCount: nextVisitorVisitCount,
+    visitCount: 1,
   });
-  userVisitors.set(tid, filtered.slice(0, 60));
+  const nextList = filtered.slice(0, 60);
+  userVisitors.set(tid, nextList);
 
   let targetProfile = users.get(tid);
   if (!targetProfile) {
@@ -1390,17 +1398,21 @@ function recordProfileVisit(viewerId, targetId) {
     };
     users.set(tid, targetProfile);
   }
-  const prevTotal = Math.max(Number(targetProfile.totalVisitCount || 0), list.length);
-  targetProfile.totalVisitCount = prevTotal + 1;
+  const uniqueVisitCount = Math.max(everSet.size, nextList.length);
+  targetProfile.totalVisitCount = uniqueVisitCount;
 
-  sendToUser(tid, {
-    type: 'PROFILE_VISITED',
-    visitorUserId: vid,
-    visitorName: viewerProfile.nickname || `User ${vid}`,
-    visitorAvatarUri: viewerProfile.avatarUri || '',
-    visitedAt: nowMs,
-    visitorsCount: targetProfile.totalVisitCount,
-  });
+  // Only emit PROFILE_VISITED badge event when a NEW unique person visits (same user revisiting won't bump count or red badge)
+  if (isNewUniqueVisitor) {
+    sendToUser(tid, {
+      type: 'PROFILE_VISITED',
+      visitorUserId: vid,
+      visitorName: viewerProfile.nickname || `User ${vid}`,
+      visitorAvatarUri: toLightweightMediaUrl(viewerProfile.avatarUri || '', 'avatar', vid),
+      visitedAt: nowMs,
+      visitorsCount: uniqueVisitCount,
+      isNewUniqueVisitor: true,
+    });
+  }
 }
 
 function searchRoomsAndUsers(rawQuery, viewerId = '') {
@@ -1413,13 +1425,17 @@ function searchRoomsAndUsers(rawQuery, viewerId = '') {
     const titleMatch = (room.title || '').toLowerCase().includes(q);
     const hostMatch = (room.hostName || '').toLowerCase().includes(q);
     if (!q || idMatch || titleMatch || hostMatch) {
-      const hostUser = users.get(room.hostId || room.id) || users.get(room.id);
+      const hostUid = room.hostId || room.id;
+      const hostUser = users.get(hostUid) || users.get(room.id);
       const validRoomDp = room.hostAvatarUri && !String(room.hostAvatarUri).startsWith('res://')
         ? room.hostAvatarUri
         : '';
       const validHostDp = hostUser?.avatarUri && !String(hostUser.avatarUri).startsWith('res://')
         ? hostUser.avatarUri
         : '';
+      const resolvedRoomDp = validRoomDp
+        ? toLightweightMediaUrl(validRoomDp, 'room', room.id)
+        : toLightweightMediaUrl(validHostDp, 'avatar', hostUid);
       matchedRoomsMap.set(room.id, {
         id: room.id,
         title: room.title || hostUser?.nickname || 'Voice Room',
@@ -1427,9 +1443,9 @@ function searchRoomsAndUsers(rawQuery, viewerId = '') {
         categoryTag: room.categoryTag || 'Popular',
         countryName: room.countryName || 'India',
         onlineCount: room.activeClients.size,
-        hostId: room.hostId || room.id,
+        hostId: hostUid,
         hostName: room.hostName || hostUser?.nickname || 'Host',
-        hostAvatarUri: validRoomDp || validHostDp || '',
+        hostAvatarUri: resolvedRoomDp,
         isLive: room.activeClients.size > 0,
         isLockedRoom: Boolean(room.roomPassword),
       });
@@ -1453,6 +1469,9 @@ function searchRoomsAndUsers(rawQuery, viewerId = '') {
         const validUserDp = u.avatarUri && !String(u.avatarUri).startsWith('res://')
           ? u.avatarUri
           : '';
+        const resolvedRoomDp = validRoomDp
+          ? toLightweightMediaUrl(validRoomDp, 'room', uid)
+          : toLightweightMediaUrl(validUserDp, 'avatar', uid);
         matchedRoomsMap.set(uid, {
           id: uid,
           title: existingRoom?.title || u.nickname || 'Voice Room',
@@ -1462,7 +1481,7 @@ function searchRoomsAndUsers(rawQuery, viewerId = '') {
           onlineCount: existingRoom ? existingRoom.activeClients.size : 0,
           hostId: uid,
           hostName: u.nickname || 'Host',
-          hostAvatarUri: validRoomDp || validUserDp || '',
+          hostAvatarUri: resolvedRoomDp,
           isLive: existingRoom ? existingRoom.activeClients.size > 0 : false,
           isLockedRoom: Boolean(existingRoom?.roomPassword),
         });
@@ -2529,7 +2548,9 @@ function getLiveRoomsSummary(maxRooms = SCALE_CONFIG.MAX_LIVE_ROOMS_PUSH) {
       const validHostDp = hostUser?.avatarUri && !String(hostUser.avatarUri).startsWith('res://')
         ? hostUser.avatarUri
         : '';
-      const rawHostDp = validRoomDp || validHostDp || '';
+      const resolvedRoomDp = validRoomDp
+        ? toLightweightMediaUrl(validRoomDp, 'room', room.id)
+        : toLightweightMediaUrl(validHostDp, 'avatar', hostUid);
       const previewIds = [];
       for (const uid of room.activeClients.keys()) {
         previewIds.push(uid);
@@ -2544,7 +2565,7 @@ function getLiveRoomsSummary(maxRooms = SCALE_CONFIG.MAX_LIVE_ROOMS_PUSH) {
         onlineCount: activeCount,
         hostId: room.hostId,
         hostName: room.hostName || hostUser?.nickname || 'Host',
-        hostAvatarUri: toLightweightMediaUrl(rawHostDp, 'avatar', hostUid),
+        hostAvatarUri: resolvedRoomDp,
         isLive: true,
         isLockedRoom: Boolean(room.roomPassword),
         activeUserIds: previewIds,
@@ -2683,6 +2704,16 @@ function buildRoomSnapshot(room) {
     cappedActiveIds.push(uid);
     if (cappedActiveIds.length >= SCALE_CONFIG.MAX_ACTIVE_USER_IDS_IN_SNAPSHOT) break;
   }
+  const validRoomDp = room.hostAvatarUri && !String(room.hostAvatarUri).startsWith('res://')
+    ? room.hostAvatarUri
+    : '';
+  const hostUserObj = users.get(hostUid) || users.get(room.id);
+  const validHostUserDp = hostUserObj?.avatarUri && !String(hostUserObj.avatarUri).startsWith('res://')
+    ? hostUserObj.avatarUri
+    : '';
+  const resolvedRoomCoverUri = validRoomDp
+    ? toLightweightMediaUrl(validRoomDp, 'room', room.id)
+    : toLightweightMediaUrl(validHostUserDp, 'avatar', hostUid);
   return {
     type: 'ROOM_STATE',
     room: {
@@ -2691,7 +2722,7 @@ function buildRoomSnapshot(room) {
       announcement: room.announcement,
       hostId: room.hostId,
       hostName: room.hostName,
-      hostAvatarUri: toLightweightMediaUrl(room.hostAvatarUri || '', 'avatar', hostUid),
+      hostAvatarUri: resolvedRoomCoverUri,
       hostFrameUrl: hostFrame.url,
       hostFrameScalePercent: hostFrame.scale,
       isHostOnOtherSeat: room.isHostOnOtherSeat,
@@ -2848,19 +2879,20 @@ app.get('/health', (req, res) => {
 });
 
 // CDN-cacheable binary media endpoint (replaces 150KB base64 WebSocket payloads with 7-day cached HTTP images)
+// 'avatar' = user's own profile DP (users map), 'room' = chat room cover DP (rooms map), 'bg' = user's profile cover
 app.get('/api/media/:kind/:userId', (req, res) => {
   const kind = String(req.params.kind || '').toLowerCase();
   const uid = String(req.params.userId || '').trim();
-  if ((kind !== 'avatar' && kind !== 'bg') || !uid || uid.length > 64) {
+  if ((kind !== 'avatar' && kind !== 'bg' && kind !== 'room') || !uid || uid.length > 64) {
     return res.status(400).send('Invalid media request');
   }
   const userObj = users.get(uid);
   const roomObj = rooms.get(uid);
   let rawUri = '';
-  if (kind === 'avatar') {
-    rawUri =
-      (userObj && isLargeInlineImage(userObj.avatarUri) ? userObj.avatarUri : '') ||
-      (roomObj && isLargeInlineImage(roomObj.hostAvatarUri) ? roomObj.hostAvatarUri : '');
+  if (kind === 'room') {
+    rawUri = roomObj && isLargeInlineImage(roomObj.hostAvatarUri) ? roomObj.hostAvatarUri : '';
+  } else if (kind === 'avatar') {
+    rawUri = userObj && isLargeInlineImage(userObj.avatarUri) ? userObj.avatarUri : '';
   } else {
     rawUri = userObj && isLargeInlineImage(userObj.bgUrl) ? userObj.bgUrl : '';
   }
@@ -5181,6 +5213,18 @@ wss.on('connection', (ws, req) => {
           });
         }
 
+        // Detach any previously bound account on this same WebSocket so multi-account switches on 1 phone never cross-receive events
+        if (meta.userId && meta.userId !== uid) {
+          if (meta.roomId) {
+            removeUserFromRoom(ws, meta.roomId, meta.userId);
+            meta.roomId = '';
+          }
+          const prevSet = userSockets.get(meta.userId);
+          if (prevSet) {
+            prevSet.delete(ws);
+            if (prevSet.size === 0) userSockets.delete(meta.userId);
+          }
+        }
         meta.userId = uid;
         addUserSocket(uid, ws);
         safeSend(ws, buildDynamicCatalogPayload());
@@ -5277,6 +5321,9 @@ wss.on('connection', (ws, req) => {
           addUserSocket(uid, ws);
           const ownRoom = rooms.get(uid);
           if (ownRoom) {
+            const ownRoomDp = ownRoom.hostAvatarUri && !String(ownRoom.hostAvatarUri).startsWith('res://')
+              ? toLightweightMediaUrl(ownRoom.hostAvatarUri, 'room', ownRoom.id)
+              : '';
             safeSend(ws, {
               type: 'MY_ROOM_UPDATE',
               room: {
@@ -5285,7 +5332,7 @@ wss.on('connection', (ws, req) => {
                 announcement: ownRoom.announcement,
                 hostId: ownRoom.hostId,
                 hostName: ownRoom.hostName,
-                hostAvatarUri: ownRoom.hostAvatarUri,
+                hostAvatarUri: ownRoomDp,
                 onlineCount: ownRoom.activeClients.size,
                 isLive: ownRoom.activeClients.size > 0,
                 isLockedRoom: Boolean(ownRoom.roomPassword),
@@ -5330,54 +5377,79 @@ wss.on('connection', (ws, req) => {
         break;
       }
 
+      case 'LOGOUT_USER': {
+        const oldUid = String(meta.userId || msg.userId || '');
+        if (meta.roomId && oldUid) {
+          removeUserFromRoom(ws, meta.roomId, oldUid);
+          meta.roomId = '';
+        }
+        if (oldUid) {
+          const oldSet = userSockets.get(oldUid);
+          if (oldSet) {
+            oldSet.delete(ws);
+            if (oldSet.size === 0) userSockets.delete(oldUid);
+          }
+        }
+        meta.userId = '';
+        break;
+      }
+
       case 'FOLLOW_USER': {
         const fromUserId = String(msg.fromUserId || meta.userId || '');
         const targetUserId = String(msg.targetUserId || '');
         if (!fromUserId || !targetUserId || fromUserId === targetUserId) break;
 
+        const targetFollowersSet = getOrCreateSet(userFollowers, targetUserId);
+        const everFollowedSet = getOrCreateSet(userEverFollowedBy, targetUserId);
+        const isNewUniqueFollower = !everFollowedSet.has(fromUserId) && !targetFollowersSet.has(fromUserId);
+
         getOrCreateSet(userFollowing, fromUserId).add(targetUserId);
-        getOrCreateSet(userFollowers, targetUserId).add(fromUserId);
+        targetFollowersSet.add(fromUserId);
+        everFollowedSet.add(fromUserId);
 
         const followerProfile = users.get(fromUserId) || {};
         const fromName = followerProfile.nickname || `User ${fromUserId}`;
-        const fromAvatarUri = followerProfile.avatarUri || '';
+        const fromAvatarUri = toLightweightMediaUrl(followerProfile.avatarUri || '', 'avatar', fromUserId);
         const nowMs = Date.now();
+        const isNowMutual = Boolean(userFollowing.get(targetUserId)?.has(fromUserId));
 
-        let alerts = userFollowAlerts.get(targetUserId);
-        if (!alerts) {
-          alerts = [];
+        if (isNewUniqueFollower) {
+          let alerts = userFollowAlerts.get(targetUserId);
+          if (!alerts) {
+            alerts = [];
+            userFollowAlerts.set(targetUserId, alerts);
+          }
+          alerts = [
+            {
+              fromUserId,
+              fromName,
+              fromAvatarUri,
+              timestampMs: nowMs,
+              isRead: false,
+            },
+            ...alerts.filter((a) => a.fromUserId !== fromUserId),
+          ].slice(0, 30);
           userFollowAlerts.set(targetUserId, alerts);
-        }
-        alerts = [
-          {
+
+          pushSystemNotificationToUser(
+            targetUserId,
+            isNowMutual ? 'Mutual Follow Unlocked! 🎉' : 'New Follower 👋',
+            isNowMutual
+              ? `${fromName} followed you back! You can now send unlimited real-time messages to each other.`
+              : `${fromName} started following you! Follow back to unlock unlimited 1-on-1 chat.`,
+            'Say Hi'
+          );
+
+          sendToUser(targetUserId, {
+            type: 'FOLLOW_NOTIFICATION',
             fromUserId,
             fromName,
             fromAvatarUri,
             timestampMs: nowMs,
-            isRead: false,
-          },
-          ...alerts.filter((a) => a.fromUserId !== fromUserId),
-        ].slice(0, 30);
-        userFollowAlerts.set(targetUserId, alerts);
-
-        const isNowMutual = Boolean(userFollowing.get(targetUserId)?.has(fromUserId));
-        pushSystemNotificationToUser(
-          targetUserId,
-          isNowMutual ? 'Mutual Follow Unlocked! 🎉' : 'New Follower 👋',
-          isNowMutual
-            ? `${fromName} followed you back! You can now send unlimited real-time messages to each other.`
-            : `${fromName} started following you! Follow back to unlock unlimited 1-on-1 chat.`,
-          'Say Hi'
-        );
-
-        sendToUser(targetUserId, {
-          type: 'FOLLOW_NOTIFICATION',
-          fromUserId,
-          fromName,
-          fromAvatarUri,
-          timestampMs: nowMs,
-          isMutualFollow: isNowMutual,
-        });
+            isMutualFollow: isNowMutual,
+            isNewUniqueFollower: true,
+          });
+        }
         sendToUser(fromUserId, {
           type: 'FOLLOW_STATE_UPDATED',
           peerUserId: targetUserId,
@@ -6393,7 +6465,13 @@ wss.on('connection', (ws, req) => {
         ];
         for (const key of allowedKeys) {
           if (fields[key] !== undefined) {
-            room[key] = fields[key] === null ? '' : fields[key];
+            if (key === 'hostAvatarUri') {
+              const incomingRoomDp = String(fields[key] || '').trim();
+              if (!incomingRoomDp || incomingRoomDp.includes('/api/media/')) continue;
+              room.hostAvatarUri = incomingRoomDp;
+            } else {
+              room[key] = fields[key] === null ? '' : fields[key];
+            }
           }
         }
         room.updatedAt = Date.now();
