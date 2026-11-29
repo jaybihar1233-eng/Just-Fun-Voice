@@ -3058,6 +3058,343 @@ function kickAndNotifyBannedUser(uid, reason) {
   });
 }
 
+// =========================================================================
+// EVIDENCE-FIRST REPORT VERIFICATION & 24-HOUR RESTRICTED MODE ENGINE
+// =========================================================================
+const RESTRICTION_DEFAULT_HOURS = 24;
+const RESTRICTION_DURATION_MS = RESTRICTION_DEFAULT_HOURS * 60 * 60 * 1000;
+const userRestrictions = new Map(); // userId -> { restrictedUntilMs, reason, evidence, appliedBy, appliedAtMs }
+const userRecentActivityLog = new Map(); // userId -> Array<{ kind, text, roomId, ts }>
+const userLastMicSpokeAt = new Map(); // userId -> tsMs
+const reportDedupeMap = new Map(); // "reporterId:targetUserId" -> tsMs
+
+const SERVER_PROFANITY_WORDS = new Set([
+  'mc', 'bc', 'bkl', 'mkc', 'bsdk', 'bhsdk', 'tmkc', 'fk', 'fuk', 'fck',
+  'sex', 'sexy', 'ass', 'cum', 'hoe', 'saala', 'sala', 'sale', 'saale', 'tatti'
+]);
+const SERVER_PROFANITY_SUBS = [
+  'madarchod', 'maderchod', 'bhenchod', 'behenchod', 'bahinchod', 'bhosdike', 'bhosdi', 'bhosda', 'bsdk', 'bhsdk',
+  'chutiya', 'chutiye', 'chutya', 'gandu', 'gaandu', 'gaand', 'randi', 'harami', 'haramkhor', 'kamina', 'kamine',
+  'kuttiya', 'kutta', 'kutte', 'chinal', 'chinaal', 'bhadwa', 'bhadwe', 'lauda', 'lawda', 'lavda', 'loda', 'lodu', 'lund',
+  'chodu', 'chodna', 'choda', 'chudai', 'choot', 'chut', 'jhatu', 'jhant', 'hijda', 'hijra', 'chakka', 'suwar', 'suar', 'dalla',
+  'terimaa', 'teribehen', 'makichut', 'bhenkelode', 'nanga', 'nangi', 'nudes', 'nude',
+  'motherfucker', 'mofo', 'fuck', 'fucking', 'fucker', 'bitch', 'asshole', 'bastard', 'bullshit',
+  'cunt', 'dick', 'cock', 'pussy', 'slut', 'whore', 'boobs', 'porn', 'xvideos', 'xnxx', 'xxx', 'horny', 'rape',
+  'मादरचोद', 'बहनचोद', 'भोसड़ी', 'भोसडी', 'चूतिया', 'चूत', 'गांडू', 'रंडी', 'लंड', 'लौड़ा', 'हरामी', 'कमीना', 'चोद', 'भड़वा'
+];
+const SERVER_OTHER_APP_WORDS = new Set([
+  'wp', 'wa', 'ig', 'fb', 'tg', 'yt', 'snap', 'imo', 'moj', 'josh', 'frnd', 'tele', 'messenger'
+]);
+const SERVER_OTHER_APP_SUBS = [
+  'whatsapp', 'watsapp', 'whatsap', 'whtsapp', 'telegram', 'teligram', 'instagram', 'instagrm', 'insta',
+  'snapchat', 'facebook', 'sharechat', 'youtube', 'tiktok', 'yalla', 'bigo', 'helloyo', 'chamet',
+  'olaparty', 'poppo', 'masti', 'hago', 'tango', 'likee', 'wechat', 'viber', 'skype', 'discord',
+  'clubhouse', 'tinder', 'bumble', 'hinge', 'omegle', 'azar', 'eloelo', 'elochat', 'sugo', 'soulchill',
+  'weplay', 'starmaker', 'smule', 'chingari', 'roposo', 'uplive', 'kumu', 'kwai', 'twitter', 'threads',
+  'व्हाट्सएप', 'व्हाट्सऐप', 'टेलीग्राम', 'इंस्टाग्राम', 'इंस्टा', 'स्नैपचैट', 'फेसबुक', 'यूट्यूब', 'टिकटॉक', 'मस्ती'
+];
+
+function checkAbuseOrOtherAppText(text) {
+  const raw = String(text || '').trim();
+  if (!raw) return { blocked: false, reason: null, snippet: '' };
+  const rawLower = raw.replace(/[\u200B-\u200D\uFEFF]/g, '').toLowerCase();
+  const leet = rawLower
+    .replace(/[@4]/g, 'a')
+    .replace(/3/g, 'e')
+    .replace(/[1!]/g, 'i')
+    .replace(/0/g, 'o')
+    .replace(/[$5]/g, 's')
+    .replace(/7/g, 't')
+    .replace(/[*_.\-/]/g, ' ');
+  const tokens = leet.split(/[^a-z0-9\u0900-\u097F]+/).filter(Boolean);
+  const compact = tokens.join('');
+  const collapseSingle = (s) => s.replace(/(.)\1+/g, '$1');
+  const compactSingle = collapseSingle(compact);
+
+  const hasProfanity =
+    tokens.some((t) => SERVER_PROFANITY_WORDS.has(t) || SERVER_PROFANITY_WORDS.has(collapseSingle(t))) ||
+    SERVER_PROFANITY_SUBS.some((w) =>
+      /[\u0900-\u097F]/.test(w)
+        ? rawLower.includes(w)
+        : w.length <= 4
+          ? tokens.some((t) => t === w || t.startsWith(w) || collapseSingle(t) === collapseSingle(w))
+          : compact.includes(w) || compactSingle.includes(collapseSingle(w))
+    );
+  if (hasProfanity) {
+    return { blocked: true, reason: 'PROFANITY_BLOCKED', snippet: raw.slice(0, 80) };
+  }
+
+  const hasLinkOrPhone =
+    /(https?:\/\/|www\.|t\.me\/|wa\.me\/|bit\.ly\/|youtu\.be\/|discord\.gg\/|[a-z0-9-]+\.(com|in|net|org|co|me|xyz|app|live)(\/|$|\s))/i.test(rawLower) ||
+    /(?<!\d)(\+?91[\s-]?)?[6-9]\d{9}(?!\d)/.test(rawLower);
+  const hasOtherApp =
+    hasLinkOrPhone ||
+    tokens.some((t) => SERVER_OTHER_APP_WORDS.has(t) || SERVER_OTHER_APP_WORDS.has(collapseSingle(t))) ||
+    SERVER_OTHER_APP_SUBS.some((a) =>
+      /[\u0900-\u097F]/.test(a)
+        ? rawLower.includes(a)
+        : a.length <= 4
+          ? tokens.some((t) => t === a || collapseSingle(t) === collapseSingle(a))
+          : compact.includes(a) || compactSingle.includes(collapseSingle(a))
+    );
+  if (hasOtherApp) {
+    return { blocked: true, reason: 'OTHER_APP_BLOCKED', snippet: raw.slice(0, 80) };
+  }
+  return { blocked: false, reason: null, snippet: '' };
+}
+
+function recordUserActivity(userId, kind, text, roomId = '') {
+  const uid = String(userId || '').trim();
+  if (!uid) return;
+  const now = Date.now();
+  let list = userRecentActivityLog.get(uid);
+  if (!list) {
+    list = [];
+    userRecentActivityLog.set(uid, list);
+  }
+  list.push({ kind: String(kind || 'TEXT'), text: String(text || '').slice(0, 200), roomId: String(roomId || ''), ts: now });
+  const cutoff = now - RESTRICTION_DURATION_MS;
+  while (list.length > 40 || (list.length > 0 && list[0].ts < cutoff)) {
+    list.shift();
+  }
+}
+
+function formatRemainingHoursMins(ms) {
+  const safeMs = Math.max(0, Number(ms || 0));
+  const totalMin = Math.ceil(safeMs / 60000);
+  const hrs = Math.floor(totalMin / 60);
+  const mins = totalMin % 60;
+  if (hrs > 0) return `${hrs}h ${mins}m`;
+  return `${Math.max(1, mins)}m`;
+}
+
+function getActiveRestriction(userId) {
+  const uid = String(userId || '').trim();
+  if (!uid) return { isRestricted: false, restrictedUntilMs: 0, remainingMs: 0, reason: '', appliedBy: '' };
+  const now = Date.now();
+  const mem = userRestrictions.get(uid);
+  const userObj = users.get(uid);
+  const untilMs = Math.max(Number(mem?.restrictedUntilMs || 0), Number(userObj?.restrictedUntilMs || 0));
+  const reason = String(mem?.reason || userObj?.restrictionReason || 'Verified policy violation');
+  const appliedBy = String(mem?.appliedBy || 'SYSTEM');
+
+  if (untilMs > now) {
+    return {
+      isRestricted: true,
+      restrictedUntilMs: untilMs,
+      remainingMs: untilMs - now,
+      reason,
+      appliedBy,
+    };
+  }
+  // Auto-expire cleanly after 24 hours
+  if (mem) userRestrictions.delete(uid);
+  if (userObj && Number(userObj.restrictedUntilMs || 0) > 0) {
+    userObj.restrictedUntilMs = 0;
+    userObj.restrictionReason = '';
+    firestoreStore.markUserDirty(uid);
+  }
+  return { isRestricted: false, restrictedUntilMs: 0, remainingMs: 0, reason: '', appliedBy: '' };
+}
+
+function isUserRestricted(userId) {
+  return getActiveRestriction(userId).isRestricted;
+}
+
+function sendRestrictedActionDenied(ws, userId, actionName = 'Action') {
+  const st = getActiveRestriction(userId);
+  const rem = formatRemainingHoursMins(st.remainingMs);
+  safeSend(ws, {
+    type: 'ACCOUNT_RESTRICTED_ACTION',
+    userId: String(userId || ''),
+    action: actionName,
+    restrictedUntilMs: st.restrictedUntilMs,
+    remainingMs: st.remainingMs,
+    reason: st.reason,
+    message: `🔒 Aapki ID 24h ke liye restricted hai (${rem} baaki). Abhi aap sirf chat room dekh sakte hain aur Greedy Baby game khel sakte hain!`,
+  });
+}
+
+function forceStandUpRestrictedUser(uid) {
+  const cleanId = String(uid || '').trim();
+  if (!cleanId) return;
+  for (const r of rooms.values()) {
+    let changed = false;
+    if (Array.isArray(r.seats)) {
+      r.seats = r.seats.map((seat) => {
+        if (seat && String(seat.occupiedUserId || '') === cleanId) {
+          changed = true;
+          return {
+            ...seat,
+            occupiedUserId: null,
+            occupiedNickname: null,
+            occupiedAvatarUri: null,
+            occupiedFrameUrl: null,
+            occupiedFrameScalePercent: 128,
+            isSpeaking: false,
+          };
+        }
+        return seat;
+      });
+    }
+    if (changed) {
+      r.updatedAt = Date.now();
+      broadcastToRoom(r, buildRoomSnapshot(r));
+    }
+  }
+}
+
+function apply24HourRestriction(targetUserId, reason, evidence = '', appliedBy = 'AUTO_VERIFIED', hours = RESTRICTION_DEFAULT_HOURS) {
+  const uid = String(targetUserId || '').trim();
+  if (!uid) return null;
+  const now = Date.now();
+  const durationMs = Math.max(1, Number(hours || RESTRICTION_DEFAULT_HOURS)) * 60 * 60 * 1000;
+  const restrictedUntilMs = now + durationMs;
+  const cleanReason = String(reason || 'Verified policy violation (Gali-galoch / Harassment)').trim();
+  userRestrictions.set(uid, {
+    restrictedUntilMs,
+    reason: cleanReason,
+    evidence: String(evidence || '').slice(0, 200),
+    appliedBy: String(appliedBy || 'AUTO_VERIFIED'),
+    appliedAtMs: now,
+  });
+  const u = users.get(uid);
+  if (u) {
+    u.restrictedUntilMs = restrictedUntilMs;
+    u.restrictionReason = cleanReason;
+    firestoreStore.markUserDirty(uid);
+  }
+  forceStandUpRestrictedUser(uid);
+  sendToUser(uid, {
+    type: 'RESTRICTION_STATUS',
+    userId: uid,
+    isRestricted: true,
+    restrictedUntilMs,
+    remainingMs: durationMs,
+    reason: cleanReason,
+    appliedBy,
+  });
+  pushSystemNotificationToUser(
+    uid,
+    '🔒 24-Hour Account Restriction',
+    `Verified violation (${cleanReason}). Agle ${Math.round(durationMs / 3600000)} ghante tak aap chat room mein jaa sakte hain aur sirf Greedy Baby game khel sakte hain (Mic, Chat, DM aur baaki actions band rahenge). 24h baad apne aap unlock ho jayega.`,
+    'OK'
+  );
+  return { userId: uid, restrictedUntilMs, reason: cleanReason };
+}
+
+function clearUserRestriction(targetUserId) {
+  const uid = String(targetUserId || '').trim();
+  if (!uid) return;
+  userRestrictions.delete(uid);
+  const u = users.get(uid);
+  if (u) {
+    u.restrictedUntilMs = 0;
+    u.restrictionReason = '';
+    firestoreStore.markUserDirty(uid);
+  }
+  sendToUser(uid, {
+    type: 'RESTRICTION_STATUS',
+    userId: uid,
+    isRestricted: false,
+    restrictedUntilMs: 0,
+    remainingMs: 0,
+    reason: '',
+  });
+  pushSystemNotificationToUser(
+    uid,
+    '🔓 Restriction Removed',
+    'Aapki ID se 24-hour restriction hata di gayi hai. Ab aap sabhi chat room, mic aur features use kar sakte hain.',
+    'OK'
+  );
+}
+
+function verifyReportEvidence(targetUserId, targetRoomId, reason, details) {
+  const uid = String(targetUserId || '').trim();
+  const now = Date.now();
+  const cutoff = now - RESTRICTION_DURATION_MS;
+  const recent = (userRecentActivityLog.get(uid) || []).filter((e) => e.ts >= cutoff);
+
+  // 1. Check logged blocked gali-galoch / other-app attempts in last 24h
+  const blockedHits = recent.filter((e) => e.kind === 'BLOCKED_VIOLATION');
+  if (blockedHits.length > 0) {
+    const latest = blockedHits[blockedHits.length - 1];
+    return {
+      verified: true,
+      likelyFakeMic: false,
+      summary: `Verified blocked abuse/other-app attempt (${latest.roomId || 'Chat'}): "${latest.text.slice(0, 60)}"`,
+    };
+  }
+
+  // 2. Scan recent Room Chat & DM messages sent by target user
+  for (let i = recent.length - 1; i >= 0; i--) {
+    const entry = recent[i];
+    if (entry.kind === 'ROOM_CHAT' || entry.kind === 'DM') {
+      const chk = checkAbuseOrOtherAppText(entry.text);
+      if (chk.blocked) {
+        return {
+          verified: true,
+          likelyFakeMic: false,
+          summary: `Verified ${chk.reason} in ${entry.kind}: "${chk.snippet}"`,
+        };
+      }
+    }
+  }
+
+  // 3. Scan live messages in reported room from target user
+  if (targetRoomId && rooms.has(targetRoomId)) {
+    const r = rooms.get(targetRoomId);
+    const msgs = Array.isArray(r.messages) ? r.messages : [];
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      const m = msgs[i];
+      if (String(m.senderId || '') === uid && Number(m.createdAtMs || 0) >= cutoff) {
+        const chk = checkAbuseOrOtherAppText(m.message || '');
+        if (chk.blocked) {
+          return {
+            verified: true,
+            likelyFakeMic: false,
+            summary: `Verified room message abuse: "${chk.snippet}"`,
+          };
+        }
+      }
+    }
+  }
+
+  // 4. Scan target user's current nickname / bio
+  const targetUser = users.get(uid);
+  if (targetUser) {
+    const nickChk = checkAbuseOrOtherAppText(targetUser.nickname || '');
+    if (nickChk.blocked) {
+      return { verified: true, likelyFakeMic: false, summary: `Verified abusive nickname: "${nickChk.snippet}"` };
+    }
+    const bioChk = checkAbuseOrOtherAppText(targetUser.bio || '');
+    if (bioChk.blocked) {
+      return { verified: true, likelyFakeMic: false, summary: `Verified abusive profile bio: "${bioChk.snippet}"` };
+    }
+  }
+
+  // 5. No text/profile/violation proof -> NEVER auto-restrict innocent user!
+  const reasonLower = `${reason || ''} ${details || ''}`.toLowerCase();
+  const isMicReport = reasonLower.includes('mic') || reasonLower.includes('voice') || reasonLower.includes('audio') || reasonLower.includes('abuse') || reasonLower.includes('harass');
+  const room = targetRoomId ? rooms.get(targetRoomId) : null;
+  const isCurrentlySeated = Boolean(room && Array.isArray(room.seats) && room.seats.some((s) => String(s?.occupiedUserId || '') === uid));
+  const lastSpoke = Number(userLastMicSpokeAt.get(uid) || 0);
+  const spokeRecently = lastSpoke > 0 && (now - lastSpoke) <= 15 * 60 * 1000;
+
+  if (isMicReport && !isCurrentlySeated && !spokeRecently) {
+    return {
+      verified: false,
+      likelyFakeMic: true,
+      summary: 'No abuse proof found & user was NOT on mic recently (Likely fake report — Zero penalty applied)',
+    };
+  }
+  return {
+    verified: false,
+    likelyFakeMic: false,
+    summary: 'No automatic chat/profile/violation proof found — queued for Admin Review (Zero penalty applied)',
+  };
+}
+
 // Public API for app dynamic catalog
 app.get('/api/config/catalog', (req, res) => {
   res.json(buildDynamicCatalogPayload());
@@ -3647,7 +3984,7 @@ const EMBEDDED_ADMIN_HTML = `<!DOCTYPE html>
           <h3>🚩 User Reports & Feedback Tickets</h3>
           <div style="overflow-x:auto;">
             <table>
-              <thead><tr><th>Type</th><th>From User</th><th>Target / Contact</th><th>Reason / Content</th><th>Time</th></tr></thead>
+              <thead><tr><th>Type</th><th>From User</th><th>Target / Proof</th><th>Reason / Evidence</th><th>Time</th><th>Admin Actions</th></tr></thead>
               <tbody id="reportsTableBody"></tbody>
             </table>
           </div>
@@ -3825,16 +4162,53 @@ const EMBEDDED_ADMIN_HTML = `<!DOCTYPE html>
         ).join('');
 
         const repRows = [
-          ...(d.reports || []).map(r => ({ type: 'REPORT', from: r.reporterId, target: r.targetUserId || r.targetRoomId, text: r.reason + ': ' + (r.details || ''), ts: r.createdAt })),
-          ...(d.feedbacks || []).map(f => ({ type: 'FEEDBACK', from: f.userId, target: f.contact || '-', text: '[' + f.type + '] ' + f.content, ts: f.createdAt }))
+          ...(d.reports || []).map(r => ({
+            type: 'REPORT',
+            id: r.id || '',
+            from: r.reporterId,
+            target: r.targetUserId || r.targetRoomId,
+            targetUserId: r.targetUserId || '',
+            proofStatus: r.proofStatus || 'NEEDS_REVIEW',
+            status: r.status || 'PENDING_REVIEW',
+            text: (r.reason || 'Report') + (r.details ? ': ' + r.details : '') + (r.proofDetails ? ' | ' + r.proofDetails : ''),
+            ts: r.createdAt
+          })),
+          ...(d.feedbacks || []).map(f => ({
+            type: 'FEEDBACK',
+            id: '',
+            from: f.userId,
+            target: f.contact || '-',
+            targetUserId: '',
+            proofStatus: '',
+            status: '',
+            text: '[' + f.type + '] ' + f.content,
+            ts: f.createdAt
+          }))
         ];
-        document.getElementById('reportsTableBody').innerHTML = repRows.map(r => '<tr>' +
-          '<td><span class="badge ' + (r.type === 'REPORT' ? 'ban' : 'ok') + '">' + r.type + '</span></td>' +
-          '<td>' + r.from + '</td>' +
-          '<td>' + r.target + '</td>' +
-          '<td>' + r.text + '</td>' +
-          '<td style="font-size:11px; color:var(--muted);">' + new Date(r.ts || Date.now()).toLocaleString() + '</td>' +
-        '</tr>').join('');
+        document.getElementById('reportsTableBody').innerHTML = repRows.map(r => {
+          const proofBadge = r.type === 'REPORT'
+            ? (r.proofStatus === 'VERIFIED_PROOF'
+              ? '<span class="badge ok">✅ VERIFIED PROOF (24H AUTO)</span>'
+              : (r.proofStatus === 'LIKELY_FAKE_MIC'
+                ? '<span class="badge">⚠️ LIKELY FAKE</span>'
+                : (r.status === 'DISMISSED' ? '<span class="badge">DISMISSED</span>' : '<span class="badge warn" style="background:#3d2f12;color:#ffd166;">🔍 NEEDS REVIEW</span>')))
+            : '<span class="badge ok">FEEDBACK</span>';
+          const actionsHtml = (r.type === 'REPORT' && r.targetUserId)
+            ? '<div style="display:flex;gap:4px;flex-wrap:wrap;">' +
+                '<button class="warn" style="padding:4px 7px;font-size:11px;" onclick="handleReportAction(\\'' + r.id + '\\', \\'RESTRICT_24H\\')">🔒 24h Lock</button>' +
+                '<button class="secondary" style="padding:4px 7px;font-size:11px;" onclick="handleReportAction(\\'' + r.id + '\\', \\'DISMISS\\')">❌ Dismiss</button>' +
+                '<button class="danger" style="padding:4px 7px;font-size:11px;" onclick="quickToggleBan(\\'' + r.targetUserId + '\\', true)">🚫 Perm Ban</button>' +
+              '</div>'
+            : '-';
+          return '<tr>' +
+            '<td><span class="badge ' + (r.type === 'REPORT' ? 'ban' : 'ok') + '">' + r.type + '</span></td>' +
+            '<td>' + r.from + '</td>' +
+            '<td><b>' + r.target + '</b><div style="margin-top:3px;">' + proofBadge + '</div></td>' +
+            '<td style="max-width:300px;font-size:12px;">' + r.text + '</td>' +
+            '<td style="font-size:11px; color:var(--muted);">' + new Date(r.ts || Date.now()).toLocaleString() + '</td>' +
+            '<td>' + actionsHtml + '</td>' +
+          '</tr>';
+        }).join('');
       } catch (e) {
         showToast(e.message, true);
       }
@@ -3843,24 +4217,41 @@ const EMBEDDED_ADMIN_HTML = `<!DOCTYPE html>
     window._walletMode = 'ADD';
     window._walletLookupCache = null;
 
+    function fmtRem24h(untilMs) {
+      const rem = Math.max(0, Number(untilMs || 0) - Date.now());
+      if (rem <= 0) return '';
+      const totalMin = Math.ceil(rem / 60000);
+      const h = Math.floor(totalMin / 60);
+      const m = totalMin % 60;
+      return h > 0 ? (h + 'h ' + m + 'm') : (m + 'm');
+    }
+
     function renderUsersTable() {
       const uBody = document.getElementById('usersTableBody');
       if (!uBody) return;
       const list = window._loadedUsers || [];
-      uBody.innerHTML = list.map(u => '<tr>' +
-        '<td><b>' + u.userId + '</b></td>' +
-        '<td>' + (u.nickname || '-') + '</td>' +
-        '<td>' + (u.isBanned ? '<span class="badge ban">BANNED</span>' : (u.isOnline ? '<span class="badge ok">ONLINE</span>' : '<span class="badge">OFFLINE</span>')) + '</td>' +
-        '<td>Lv.' + (u.level || 0) + ' / ✨' + (u.totalCharmPoints || 0) + '</td>' +
-        '<td>🪙 ' + Number(u.coins || 0).toLocaleString() + ' / 💎 ' + Number(u.diamonds || 0).toLocaleString() + '</td>' +
-        '<td style="font-size:11px; color:var(--muted); max-width:180px; word-break:break-all;">' + ((u.deviceKeys || []).join(', ') || '-') + '</td>' +
-        '<td style="display:flex; gap:4px; flex-wrap:wrap;">' +
-          '<button class="' + (u.isBanned ? 'secondary' : 'danger') + '" style="padding:5px 8px; font-size:11px;" onclick="quickToggleBan(\\'' + u.userId + '\\', ' + (!u.isBanned) + ')">' + (u.isBanned ? 'Unban' : 'Ban') + '</button>' +
-          '<button style="padding:5px 8px; font-size:11px; background:#19cc9d; color:#062119;" onclick="prefillWallet(\\'' + u.userId + '\\', \\'ADD\\')">➕ Coins</button>' +
-          '<button class="danger" style="padding:5px 8px; font-size:11px;" onclick="prefillWallet(\\'' + u.userId + '\\', \\'DEDUCT\\')">➖ Coins</button>' +
-          '<button class="warn" style="padding:5px 8px; font-size:11px;" onclick="prefillWallet(\\'' + u.userId + '\\', \\'SET\\')">🎯 Set</button>' +
-        '</td></tr>'
-      ).join('');
+      uBody.innerHTML = list.map(u => {
+        const isRestr = Boolean(u.isRestricted && Number(u.restrictedUntilMs || 0) > Date.now());
+        const statusHtml = u.isBanned
+          ? '<span class="badge ban">BANNED</span>'
+          : (isRestr
+            ? '<span class="badge warn" style="background:#3d2f12;color:#ffd166;">🔒 24H LOCK (' + fmtRem24h(u.restrictedUntilMs) + ')</span>'
+            : (u.isOnline ? '<span class="badge ok">ONLINE</span>' : '<span class="badge">OFFLINE</span>'));
+        return '<tr>' +
+          '<td><b>' + u.userId + '</b></td>' +
+          '<td>' + (u.nickname || '-') + '</td>' +
+          '<td>' + statusHtml + '</td>' +
+          '<td>Lv.' + (u.level || 0) + ' / ✨' + (u.totalCharmPoints || 0) + '</td>' +
+          '<td>🪙 ' + Number(u.coins || 0).toLocaleString() + ' / 💎 ' + Number(u.diamonds || 0).toLocaleString() + '</td>' +
+          '<td style="font-size:11px; color:var(--muted); max-width:180px; word-break:break-all;">' + ((u.deviceKeys || []).join(', ') || '-') + '</td>' +
+          '<td style="display:flex; gap:4px; flex-wrap:wrap;">' +
+            '<button class="' + (isRestr ? 'secondary' : 'warn') + '" style="padding:5px 8px; font-size:11px;" onclick="quickToggleRestrict(\\'' + u.userId + '\\', ' + (!isRestr) + ')">' + (isRestr ? '🔓 Unlock' : '🔒 24h Lock') + '</button>' +
+            '<button class="' + (u.isBanned ? 'secondary' : 'danger') + '" style="padding:5px 8px; font-size:11px;" onclick="quickToggleBan(\\'' + u.userId + '\\', ' + (!u.isBanned) + ')">' + (u.isBanned ? 'Unban' : 'Ban') + '</button>' +
+            '<button style="padding:5px 8px; font-size:11px; background:#19cc9d; color:#062119;" onclick="prefillWallet(\\'' + u.userId + '\\', \\'ADD\\')">➕ Coins</button>' +
+            '<button class="danger" style="padding:5px 8px; font-size:11px;" onclick="prefillWallet(\\'' + u.userId + '\\', \\'DEDUCT\\')">➖ Coins</button>' +
+            '<button class="warn" style="padding:5px 8px; font-size:11px;" onclick="prefillWallet(\\'' + u.userId + '\\', \\'SET\\')">🎯 Set</button>' +
+          '</td></tr>';
+      }).join('');
     }
 
     function setWalletMode(mode) {
@@ -3934,6 +4325,27 @@ const EMBEDDED_ADMIN_HTML = `<!DOCTYPE html>
     async function quickToggleBan(uid, ban) {
       document.getElementById('banUserId').value = uid;
       await banUser(ban);
+    }
+
+    async function quickToggleRestrict(uid, restrict) {
+      try {
+        await api('/api/admin/users/restrict', 'POST', {
+          userId: uid,
+          restrict: Boolean(restrict),
+          hours: 24,
+          reason: restrict ? '24h Restricted by Admin (Greedy Baby & Room Listen Only)' : ''
+        });
+        showToast(restrict ? 'User ' + uid + ' locked for 24h (Greedy Baby Only)!' : 'User ' + uid + ' UNLOCKED!');
+        loadAll();
+      } catch (e) { showToast(e.message, true); }
+    }
+
+    async function handleReportAction(reportId, action) {
+      try {
+        await api('/api/admin/reports/action', 'POST', { reportId, action });
+        showToast(action === 'RESTRICT_24H' ? 'Report verified: User locked for 24h!' : 'Report dismissed (No action taken).');
+        loadAll();
+      } catch (e) { showToast(e.message, true); }
     }
 
     async function banUser(ban) {
@@ -4529,6 +4941,7 @@ app.get('/api/admin/overview', requireAdminAuth, (req, res) => {
     const uid = String(u.userId || '');
     const devKeys = Array.from(userKnownDevices.get(uid) || []);
     const isDevBanned = devKeys.some((k) => bannedDeviceKeys.has(k));
+    const rest = getActiveRestriction(uid);
     return {
       userId: uid,
       nickname: u.nickname || `User ${uid}`,
@@ -4539,6 +4952,9 @@ app.get('/api/admin/overview', requireAdminAuth, (req, res) => {
       diamonds: Number(userDiamonds.get(uid) || 0),
       isOnline: Boolean(userSockets.get(uid)?.size),
       isBanned: bannedUserIds.has(uid) || isDevBanned,
+      isRestricted: rest.isRestricted,
+      restrictedUntilMs: rest.restrictedUntilMs,
+      restrictionReason: rest.reason,
       deviceKeys: devKeys,
     };
   });
@@ -4546,6 +4962,7 @@ app.get('/api/admin/overview', requireAdminAuth, (req, res) => {
   for (const s of userSockets.values()) {
     if (s && s.size > 0) onlineCount += 1;
   }
+  const restrictedUsersCount = userList.filter((u) => u.isRestricted).length;
   res.json({
     stats: {
       totalUsers: users.size,
@@ -4553,6 +4970,7 @@ app.get('/api/admin/overview', requireAdminAuth, (req, res) => {
       liveRoomsCount: getLiveRoomsSummary().length,
       bannedUsersCount: bannedUserIds.size,
       bannedDevicesCount: bannedDeviceKeys.size,
+      restrictedUsersCount,
     },
     users: userList,
     gifts: Array.from(DYNAMIC_GIFTS_CATALOG.values()),
@@ -4589,6 +5007,47 @@ app.post('/api/admin/users/ban', requireAdminAuth, (req, res) => {
   }
   firestoreStore.markGlobalDirty();
   res.json({ ok: true, userId, banned: ban });
+});
+
+app.post('/api/admin/users/restrict', requireAdminAuth, (req, res) => {
+  const userId = String(req.body.userId || '').trim();
+  const restrict = Boolean(req.body.restrict);
+  const hours = Math.max(1, Math.min(720, Number(req.body.hours || 24)));
+  const reason = String(req.body.reason || '24h Restricted by Admin').trim();
+  if (!userId) return res.status(400).json({ error: 'userId is required' });
+  if (restrict) {
+    const applied = apply24HourRestriction(userId, reason, 'Manual Admin Action', 'ADMIN', hours);
+    res.json({ ok: true, userId, restricted: true, restrictedUntilMs: applied?.restrictedUntilMs || 0 });
+  } else {
+    clearUserRestriction(userId);
+    res.json({ ok: true, userId, restricted: false, restrictedUntilMs: 0 });
+  }
+});
+
+app.post('/api/admin/reports/action', requireAdminAuth, (req, res) => {
+  const reportId = String(req.body.reportId || '').trim();
+  const action = String(req.body.action || '').trim().toUpperCase();
+  const rep = reports.find((r) => r.id === reportId);
+  if (!rep) return res.status(404).json({ error: 'Report not found' });
+  if (action === 'RESTRICT_24H') {
+    if (!rep.targetUserId) return res.status(400).json({ error: 'Report has no targetUserId' });
+    const applied = apply24HourRestriction(
+      rep.targetUserId,
+      `Admin Verified Report: ${rep.reason}`,
+      rep.details || rep.proofDetails || '',
+      'ADMIN_REPORT_REVIEW',
+      24
+    );
+    rep.status = 'ADMIN_RESTRICTED_24H';
+    rep.proofStatus = 'VERIFIED_PROOF';
+    rep.reviewedAt = Date.now();
+    return res.json({ ok: true, reportId, status: rep.status, restrictedUntilMs: applied?.restrictedUntilMs || 0 });
+  } else if (action === 'DISMISS') {
+    rep.status = 'DISMISSED';
+    rep.reviewedAt = Date.now();
+    return res.json({ ok: true, reportId, status: rep.status });
+  }
+  return res.status(400).json({ error: 'Invalid action (use RESTRICT_24H or DISMISS)' });
 });
 
 app.post('/api/admin/devices/ban', requireAdminAuth, (req, res) => {
@@ -5516,7 +5975,23 @@ wss.on('connection', (ws, req) => {
         evaluateInviteDay3Retention(uid, msg.deviceIntegrity || null);
         if (catalogManager) catalogManager.onUserLogin(uid);
         const latestProf = users.get(uid) || merged;
-        safeSend(ws, { type: 'USER_REGISTERED', profile: latestProf });
+        const activeRestr = getActiveRestriction(uid);
+        safeSend(ws, {
+          type: 'USER_REGISTERED',
+          profile: {
+            ...latestProf,
+            restrictedUntilMs: activeRestr.restrictedUntilMs,
+            restrictionReason: activeRestr.reason,
+          },
+        });
+        safeSend(ws, {
+          type: 'RESTRICTION_STATUS',
+          userId: uid,
+          isRestricted: activeRestr.isRestricted,
+          restrictedUntilMs: activeRestr.restrictedUntilMs,
+          remainingMs: activeRestr.remainingMs,
+          reason: activeRestr.reason,
+        });
         safeSend(ws, {
           type: 'MEDAL_PROGRESS_SYNC',
           userId: uid,
@@ -5636,6 +6111,10 @@ wss.on('connection', (ws, req) => {
         const fromUserId = String(msg.fromUserId || meta.userId || '');
         const targetUserId = String(msg.targetUserId || '');
         if (!fromUserId || !targetUserId || fromUserId === targetUserId) break;
+        if (isUserRestricted(fromUserId)) {
+          sendRestrictedActionDenied(ws, fromUserId, 'Follow');
+          break;
+        }
 
         const targetFollowersSet = getOrCreateSet(userFollowers, targetUserId);
         const everFollowedSet = getOrCreateSet(userEverFollowedBy, targetUserId);
@@ -5714,6 +6193,10 @@ wss.on('connection', (ws, req) => {
         const fromUserId = String(msg.fromUserId || meta.userId || '');
         const targetUserId = String(msg.targetUserId || '');
         if (!fromUserId || !targetUserId) break;
+        if (isUserRestricted(fromUserId)) {
+          sendRestrictedActionDenied(ws, fromUserId, 'Unfollow');
+          break;
+        }
 
         userFollowing.get(fromUserId)?.delete(targetUserId);
         userFollowers.get(targetUserId)?.delete(fromUserId);
@@ -5772,84 +6255,36 @@ wss.on('connection', (ws, req) => {
         const hasMedia = Boolean(msg.audioBase64 || msg.imageBase64 || msg.giftName);
         if (!fromUserId || !toUserId || (!text.trim() && !hasMedia)) break;
 
+        // Enforce 24h Restricted Mode on all user DMs (only Greedy Baby & Room Listen allowed)
+        if (toUserId !== '10000' && isUserRestricted(fromUserId)) {
+          sendRestrictedActionDenied(ws, fromUserId, 'Direct Message');
+          safeSend(ws, {
+            type: 'DM_REJECTED',
+            peerUserId: toUserId,
+            reason: 'ACCOUNT_RESTRICTED_24H',
+            rejectedMessageId: String(msg.id || ''),
+            message: '🔒 Aapki ID 24h ke liye restricted hai. Abhi DM bhejna band hai!',
+          });
+          break;
+        }
+
         // Server-side DM Content Safety Filter (blocks profanity/gali-galoch & other app names/links/numbers)
         if (toUserId !== '10000' && text.trim() && msgType === 'TEXT') {
-          const rawLower = text.replace(/[\u200B-\u200D\uFEFF]/g, '').toLowerCase();
-          const leet = rawLower
-            .replace(/[@4]/g, 'a')
-            .replace(/3/g, 'e')
-            .replace(/[1!]/g, 'i')
-            .replace(/0/g, 'o')
-            .replace(/[$5]/g, 's')
-            .replace(/7/g, 't')
-            .replace(/[*_.\-/]/g, ' ');
-          const tokens = leet.split(/[^a-z0-9\u0900-\u097F]+/).filter(Boolean);
-          const compact = tokens.join('');
-          const collapseSingle = (s) => s.replace(/(.)\1+/g, '$1');
-          const compactSingle = collapseSingle(compact);
-
-          const profanityWords = new Set(['mc', 'bc', 'bkl', 'mkc', 'bsdk', 'bhsdk', 'tmkc', 'fk', 'fuk', 'fck', 'sex', 'sexy', 'ass', 'cum', 'hoe', 'saala', 'sala', 'sale', 'saale', 'tatti']);
-          const profanitySubs = [
-            'madarchod', 'maderchod', 'bhenchod', 'behenchod', 'bahinchod', 'bhosdike', 'bhosdi', 'bhosda', 'bsdk', 'bhsdk',
-            'chutiya', 'chutiye', 'chutya', 'gandu', 'gaandu', 'gaand', 'randi', 'harami', 'haramkhor', 'kamina', 'kamine',
-            'kuttiya', 'kutta', 'kutte', 'chinal', 'chinaal', 'bhadwa', 'bhadwe', 'lauda', 'lawda', 'lavda', 'loda', 'lodu', 'lund',
-            'chodu', 'chodna', 'choda', 'chudai', 'choot', 'chut', 'jhatu', 'jhant', 'hijda', 'hijra', 'chakka', 'suwar', 'suar', 'dalla',
-            'terimaa', 'teribehen', 'makichut', 'bhenkelode', 'nanga', 'nangi', 'nudes', 'nude',
-            'motherfucker', 'mofo', 'fuck', 'fucking', 'fucker', 'bitch', 'asshole', 'bastard', 'bullshit',
-            'cunt', 'dick', 'cock', 'pussy', 'slut', 'whore', 'boobs', 'porn', 'xvideos', 'xnxx', 'xxx', 'horny', 'rape',
-            'मादरचोद', 'बहनचोद', 'भोसड़ी', 'भोसडी', 'चूतिया', 'चूत', 'गांडू', 'रंडी', 'लंड', 'लौड़ा', 'हरामी', 'कमीना', 'चोद', 'भड़वा',
-          ];
-          const appWords = new Set(['wp', 'wa', 'ig', 'fb', 'tg', 'yt', 'snap', 'imo', 'moj', 'josh', 'frnd', 'tele', 'messenger']);
-          const appSubs = [
-            'whatsapp', 'watsapp', 'whatsap', 'whtsapp', 'telegram', 'teligram', 'instagram', 'instagrm', 'insta',
-            'snapchat', 'facebook', 'sharechat', 'youtube', 'tiktok', 'yalla', 'bigo', 'helloyo', 'chamet',
-            'olaparty', 'poppo', 'masti', 'hago', 'tango', 'likee', 'wechat', 'viber', 'skype', 'discord',
-            'clubhouse', 'tinder', 'bumble', 'hinge', 'omegle', 'azar', 'eloelo', 'elochat', 'sugo', 'soulchill',
-            'weplay', 'starmaker', 'smule', 'chingari', 'roposo', 'uplive', 'kumu', 'kwai', 'twitter', 'threads',
-            'व्हाट्सएप', 'व्हाट्सऐप', 'टेलीग्राम', 'इंस्टाग्राम', 'इंस्टा', 'स्नैपचैट', 'फेसबुक', 'यूट्यूब', 'टिकटॉक', 'मस्ती',
-          ];
-          const hasProfanity =
-            tokens.some((t) => profanityWords.has(t) || profanityWords.has(collapseSingle(t))) ||
-            profanitySubs.some((w) =>
-              /[\u0900-\u097F]/.test(w)
-                ? rawLower.includes(w)
-                : w.length <= 4
-                  ? tokens.some((t) => t === w || t.startsWith(w) || collapseSingle(t) === collapseSingle(w))
-                  : compact.includes(w) || compactSingle.includes(collapseSingle(w))
-            );
-          if (hasProfanity) {
+          const check = checkAbuseOrOtherAppText(text);
+          if (check.blocked) {
+            recordUserActivity(fromUserId, 'BLOCKED_VIOLATION', text, `DM:${toUserId}`);
             safeSend(ws, {
               type: 'DM_REJECTED',
               peerUserId: toUserId,
-              reason: 'PROFANITY_BLOCKED',
+              reason: check.reason,
               rejectedMessageId: String(msg.id || ''),
-              message: '⚠️ DM mein gali-galoch ya galat bhasha bhejna strictly mana hai!',
+              message: check.reason === 'PROFANITY_BLOCKED'
+                ? '⚠️ DM mein gali-galoch ya galat bhasha bhejna strictly mana hai!'
+                : '⚠️ DM mein dusre app ka naam (WhatsApp/Insta/Telegram etc.), link ya number share karna mana hai!',
             });
             break;
           }
-          const hasLinkOrPhone =
-            /(https?:\/\/|www\.|t\.me\/|wa\.me\/|bit\.ly\/|youtu\.be\/|discord\.gg\/|[a-z0-9-]+\.(com|in|net|org|co|me|xyz|app|live)(\/|$|\s))/i.test(rawLower) ||
-            /(?<!\d)(\+?91[\s-]?)?[6-9]\d{9}(?!\d)/.test(rawLower);
-          const hasOtherApp =
-            hasLinkOrPhone ||
-            tokens.some((t) => appWords.has(t) || appWords.has(collapseSingle(t))) ||
-            appSubs.some((a) =>
-              /[\u0900-\u097F]/.test(a)
-                ? rawLower.includes(a)
-                : a.length <= 4
-                  ? tokens.some((t) => t === a || collapseSingle(t) === collapseSingle(a))
-                  : compact.includes(a) || compactSingle.includes(collapseSingle(a))
-            );
-          if (hasOtherApp) {
-            safeSend(ws, {
-              type: 'DM_REJECTED',
-              peerUserId: toUserId,
-              reason: 'OTHER_APP_BLOCKED',
-              rejectedMessageId: String(msg.id || ''),
-              message: '⚠️ DM mein dusre app ka naam (WhatsApp/Insta/Telegram etc.), link ya number share karna mana hai!',
-            });
-            break;
-          }
+          recordUserActivity(fromUserId, 'DM', text, toUserId);
         }
 
         const threadKey = getThreadKey(fromUserId, toUserId);
@@ -6061,6 +6496,10 @@ wss.on('connection', (ws, req) => {
         const fromUserId = String(msg.fromUserId || meta.userId || '');
         const targetUserId = String(msg.targetUserId || '');
         if (!fromUserId || !targetUserId || fromUserId === targetUserId) break;
+        if (isUserRestricted(fromUserId)) {
+          sendRestrictedActionDenied(ws, fromUserId, 'Block User');
+          break;
+        }
         let map = blockedUsers.get(fromUserId);
         if (!map) {
           map = new Map();
@@ -6082,6 +6521,10 @@ wss.on('connection', (ws, req) => {
         const fromUserId = String(msg.fromUserId || meta.userId || '');
         const targetUserId = String(msg.targetUserId || '');
         if (!fromUserId || !targetUserId) break;
+        if (isUserRestricted(fromUserId)) {
+          sendRestrictedActionDenied(ws, fromUserId, 'Unblock User');
+          break;
+        }
         blockedUsers.get(fromUserId)?.delete(targetUserId);
         firestoreStore.markUserDirty(fromUserId);
         pushSocialSyncToUser(fromUserId);
@@ -6098,18 +6541,67 @@ wss.on('connection', (ws, req) => {
       }
 
       case 'SUBMIT_REPORT': {
+        const reporterId = String(msg.reporterId || meta.userId || '').trim();
+        const targetUserId = String(msg.targetUserId || '').trim();
+        const targetRoomId = String(msg.targetRoomId || '').trim();
+        const reason = String(msg.reason || 'Other').trim();
+        const details = String(msg.details || '').trim();
+        const now = Date.now();
+
+        // Deduplicate same reporter -> same target within 24h to stop fake report spam
+        const dedupeKey = `${reporterId}:${targetUserId || targetRoomId}`;
+        const prevReportAt = Number(reportDedupeMap.get(dedupeKey) || 0);
+        if (reporterId && prevReportAt > 0 && (now - prevReportAt) < RESTRICTION_DURATION_MS) {
+          safeSend(ws, {
+            type: 'REPORT_ACK',
+            reportId: 'duplicate',
+            duplicate: true,
+            verified: false,
+            actionTaken: 'ALREADY_REPORTED',
+          });
+          break;
+        }
+        if (reporterId) reportDedupeMap.set(dedupeKey, now);
+
+        // Evidence-First Verification: ZERO penalty unless real abuse proof exists!
+        const evidence = targetUserId
+          ? verifyReportEvidence(targetUserId, targetRoomId, reason, details)
+          : { verified: false, likelyFakeMic: false, summary: 'Room report queued for Admin review' };
+
+        let status = 'PENDING_REVIEW';
+        let proofStatus = evidence.likelyFakeMic ? 'LIKELY_FAKE_MIC' : 'NEEDS_REVIEW';
+        if (evidence.verified && targetUserId && targetUserId !== reporterId) {
+          apply24HourRestriction(
+            targetUserId,
+            `Verified Report (${reason})`,
+            evidence.summary,
+            'AUTO_VERIFIED',
+            RESTRICTION_DEFAULT_HOURS
+          );
+          status = 'AUTO_RESTRICTED_24H';
+          proofStatus = 'VERIFIED_PROOF';
+        }
+
         const record = {
-          id: `rep_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-          reporterId: String(msg.reporterId || meta.userId || ''),
-          targetUserId: String(msg.targetUserId || ''),
-          targetRoomId: String(msg.targetRoomId || ''),
-          reason: String(msg.reason || 'Other'),
-          details: String(msg.details || ''),
-          createdAt: Date.now(),
+          id: `rep_${now}_${Math.random().toString(36).slice(2, 6)}`,
+          reporterId,
+          targetUserId,
+          targetRoomId,
+          reason,
+          details,
+          status,
+          proofStatus,
+          proofDetails: evidence.summary,
+          createdAt: now,
         };
         reports.push(record);
         if (reports.length > 500) reports.shift();
-        safeSend(ws, { type: 'REPORT_ACK', reportId: record.id });
+        safeSend(ws, {
+          type: 'REPORT_ACK',
+          reportId: record.id,
+          verified: evidence.verified,
+          actionTaken: evidence.verified ? 'RESTRICTED_24H' : 'QUEUED_FOR_REVIEW',
+        });
         break;
       }
 
@@ -6191,6 +6683,10 @@ wss.on('connection', (ws, req) => {
         const coinsSpent = Math.max(0, Math.floor(Number(msg.coinsSpent || charmDelta)));
         const txId = String(msg.txId || '').trim();
         if (!fromUserId || coinsSpent <= 0) break;
+        if (isUserRestricted(fromUserId)) {
+          sendRestrictedActionDenied(ws, fromUserId, 'Send Gift');
+          break;
+        }
         if (meta.userId && fromUserId !== meta.userId) break;
         if (!meta.userId) meta.userId = fromUserId;
         addUserSocket(fromUserId, ws);
@@ -6547,10 +7043,15 @@ wss.on('connection', (ws, req) => {
       case 'ROOM_SOUND_EFFECT': {
         const room = rooms.get(String(msg.roomId || ''));
         if (!room) break;
+        const soundSender = String(msg.senderId || meta.userId || '');
+        if (soundSender && isUserRestricted(soundSender)) {
+          sendRestrictedActionDenied(ws, soundSender, 'Sound Effect');
+          break;
+        }
         broadcastToRoom(room, {
           type: 'ROOM_SOUND_EFFECT',
           roomId: room.id,
-          senderId: String(msg.senderId || meta.userId || ''),
+          senderId: soundSender,
           senderName: String(msg.senderName || 'User'),
           effectId: String(msg.effectId || 'applause'),
           effectName: String(msg.effectName || 'Applause'),
@@ -6575,6 +7076,11 @@ wss.on('connection', (ws, req) => {
       case 'CREATE_OR_SAVE_ROOM': {
         const { roomId, title, announcement, hostId, hostName, hostAvatarUri, roomPassword } = msg;
         if (!roomId) break;
+        const creatorUid = String(hostId || meta.userId || '');
+        if (creatorUid && isUserRestricted(creatorUid)) {
+          sendRestrictedActionDenied(ws, creatorUid, 'Room Settings');
+          break;
+        }
         const room = getOrCreateRoom(roomId, {
           title,
           announcement,
@@ -6708,6 +7214,19 @@ wss.on('connection', (ws, req) => {
         const { roomId, updatedSeats, localUserId, currentLocalSeatIndex, isModeratorSeatEdit } = msg;
         const room = rooms.get(roomId);
         if (!room || !Array.isArray(updatedSeats)) break;
+        const seatActorId = String(localUserId || meta.userId || '');
+        if (seatActorId && isUserRestricted(seatActorId)) {
+          if (currentLocalSeatIndex !== null && currentLocalSeatIndex !== undefined) {
+            sendRestrictedActionDenied(ws, seatActorId, 'Mic Seat');
+            safeSend(ws, buildRoomSnapshot(room));
+            break;
+          }
+          if (isModeratorSeatEdit) {
+            sendRestrictedActionDenied(ws, seatActorId, 'Room Moderator Action');
+            safeSend(ws, buildRoomSnapshot(room));
+            break;
+          }
+        }
 
         room.seats = room.seats.map((serverSeat, idx) => {
           const localSeat = updatedSeats[idx] || serverSeat;
@@ -6762,6 +7281,10 @@ wss.on('connection', (ws, req) => {
         const { roomId, fields } = msg;
         const room = rooms.get(roomId);
         if (!room || !fields) break;
+        if (meta.userId && isUserRestricted(meta.userId)) {
+          sendRestrictedActionDenied(ws, meta.userId, 'Room Settings');
+          break;
+        }
 
         const allowedKeys = [
           'title',
@@ -6805,6 +7328,29 @@ wss.on('connection', (ws, req) => {
         const { roomId, message } = msg;
         const room = rooms.get(roomId);
         if (!room || !message) break;
+        const isSystemOrEnter = Boolean(message.isEnterRoom || message.isSystem);
+        const msgSenderId = String(message.senderId || meta.userId || '');
+        if (!isSystemOrEnter && msgSenderId && isUserRestricted(msgSenderId)) {
+          sendRestrictedActionDenied(ws, msgSenderId, 'Room Chat');
+          break;
+        }
+        if (!isSystemOrEnter && message.message) {
+          const chk = checkAbuseOrOtherAppText(message.message);
+          if (chk.blocked) {
+            recordUserActivity(msgSenderId, 'BLOCKED_VIOLATION', message.message, `ROOM:${roomId}`);
+            safeSend(ws, {
+              type: 'ACCOUNT_RESTRICTED_ACTION',
+              userId: msgSenderId,
+              action: 'Room Chat',
+              restrictedUntilMs: 0,
+              message: chk.reason === 'PROFANITY_BLOCKED'
+                ? '⚠️ Room chat mein gali-galoch ya galat bhasha likhna mana hai!'
+                : '⚠️ Room chat mein dusre app ka naam, link ya number share karna mana hai!',
+            });
+            break;
+          }
+          recordUserActivity(msgSenderId, 'ROOM_CHAT', message.message, roomId);
+        }
         const knownSender = message.senderId ? users.get(message.senderId) : null;
         const resolvedAvatar = message.senderAvatarUri || (knownSender && knownSender.avatarUri) || '';
         const chatItem = {
@@ -6870,6 +7416,13 @@ wss.on('connection', (ws, req) => {
         const { roomId, senderId, targetPeerIds } = msg;
         const room = rooms.get(roomId);
         if (!room) break;
+        const voiceUid = String(senderId || meta.userId || '');
+        if (voiceUid && isUserRestricted(voiceUid)) {
+          break;
+        }
+        if (voiceUid) {
+          userLastMicSpokeAt.set(voiceUid, Date.now());
+        }
         if (Array.isArray(targetPeerIds)) {
           const raw = JSON.stringify(msg);
           for (const targetId of targetPeerIds) {

@@ -972,7 +972,7 @@
           <h3>🚩 User Reports & Feedback Tickets</h3>
           <div style="overflow-x:auto;">
             <table>
-              <thead><tr><th>Type</th><th>From User</th><th>Target / Contact</th><th>Reason / Content</th><th>Time</th></tr></thead>
+              <thead><tr><th>Type</th><th>From User</th><th>Target / Proof</th><th>Reason / Evidence</th><th>Time</th><th>Admin Actions</th></tr></thead>
               <tbody id="reportsTableBody"></tbody>
             </table>
           </div>
@@ -1321,18 +1321,55 @@
 
         // Reports & Feedbacks
         const repRows = [
-          ...(d.reports || []).map(r => ({ type: 'REPORT', from: r.reporterId, target: r.targetUserId || r.targetRoomId, text: `${r.reason}: ${r.details || ''}`, ts: r.createdAt })),
-          ...(d.feedbacks || []).map(f => ({ type: 'FEEDBACK', from: f.userId, target: f.contact || '-', text: `[${f.type}] ${f.content}`, ts: f.createdAt }))
+          ...(d.reports || []).map(r => ({
+            type: 'REPORT',
+            id: r.id || '',
+            from: r.reporterId,
+            target: r.targetUserId || r.targetRoomId,
+            targetUserId: r.targetUserId || '',
+            proofStatus: r.proofStatus || 'NEEDS_REVIEW',
+            status: r.status || 'PENDING_REVIEW',
+            text: `${r.reason || 'Report'}${r.details ? ': ' + r.details : ''}${r.proofDetails ? ' | ' + r.proofDetails : ''}`,
+            ts: r.createdAt
+          })),
+          ...(d.feedbacks || []).map(f => ({
+            type: 'FEEDBACK',
+            id: '',
+            from: f.userId,
+            target: f.contact || '-',
+            targetUserId: '',
+            proofStatus: '',
+            status: '',
+            text: `[${f.type}] ${f.content}`,
+            ts: f.createdAt
+          }))
         ];
-        document.getElementById('reportsTableBody').innerHTML = repRows.map(r => `
-          <tr>
-            <td><span class="badge ${r.type === 'REPORT' ? 'ban' : 'ok'}">${r.type}</span></td>
-            <td>${r.from}</td>
-            <td>${r.target}</td>
-            <td>${r.text}</td>
-            <td style="font-size:11px; color:var(--muted);">${new Date(r.ts || Date.now()).toLocaleString()}</td>
-          </tr>
-        `).join('');
+        document.getElementById('reportsTableBody').innerHTML = repRows.map(r => {
+          const proofBadge = r.type === 'REPORT'
+            ? (r.proofStatus === 'VERIFIED_PROOF'
+              ? '<span class="badge ok">✅ VERIFIED PROOF (24H AUTO)</span>'
+              : (r.proofStatus === 'LIKELY_FAKE_MIC'
+                ? '<span class="badge">⚠️ LIKELY FAKE</span>'
+                : (r.status === 'DISMISSED' ? '<span class="badge">DISMISSED</span>' : '<span class="badge warn" style="background:#3d2f12;color:#ffd166;">🔍 NEEDS REVIEW</span>')))
+            : '<span class="badge ok">FEEDBACK</span>';
+          const actionsHtml = (r.type === 'REPORT' && r.targetUserId)
+            ? `<div style="display:flex;gap:4px;flex-wrap:wrap;">
+                <button class="warn" style="padding:4px 7px;font-size:11px;" onclick="handleReportAction('${r.id}', 'RESTRICT_24H')">🔒 24h Lock</button>
+                <button class="secondary" style="padding:4px 7px;font-size:11px;" onclick="handleReportAction('${r.id}', 'DISMISS')">❌ Dismiss</button>
+                <button class="danger" style="padding:4px 7px;font-size:11px;" onclick="quickToggleBan('${r.targetUserId}', true)">🚫 Perm Ban</button>
+              </div>`
+            : '-';
+          return `
+            <tr>
+              <td><span class="badge ${r.type === 'REPORT' ? 'ban' : 'ok'}">${r.type}</span></td>
+              <td>${r.from}</td>
+              <td><b>${r.target}</b><div style="margin-top:3px;">${proofBadge}</div></td>
+              <td style="max-width:300px;font-size:12px;">${r.text}</td>
+              <td style="font-size:11px; color:var(--muted);">${new Date(r.ts || Date.now()).toLocaleString()}</td>
+              <td>${actionsHtml}</td>
+            </tr>
+          `;
+        }).join('');
       } catch (e) {
         showToast(e.message, true);
       }
@@ -1340,6 +1377,15 @@
 
     window._walletMode = 'ADD';
     window._walletLookupCache = null;
+
+    function fmtRem24h(untilMs) {
+      const rem = Math.max(0, Number(untilMs || 0) - Date.now());
+      if (rem <= 0) return '';
+      const totalMin = Math.ceil(rem / 60000);
+      const h = Math.floor(totalMin / 60);
+      const m = totalMin % 60;
+      return h > 0 ? `${h}h ${m}m` : `${m}m`;
+    }
 
     function renderUsersTable() {
       const uBody = document.getElementById('usersTableBody');
@@ -1349,24 +1395,31 @@
         if (!q) return true;
         return String(u.userId || '').toLowerCase().includes(q) || String(u.nickname || '').toLowerCase().includes(q);
       });
-      uBody.innerHTML = list.map(u => `
-        <tr>
-          <td><b>${u.userId}</b></td>
-          <td>${u.nickname || '-'}</td>
-          <td>
-            ${u.isBanned ? '<span class="badge ban">BANNED</span>' : (u.isOnline ? '<span class="badge ok">ONLINE</span>' : '<span class="badge">OFFLINE</span>')}
-          </td>
-          <td>Lv.${u.level || 0} / ✨${u.totalCharmPoints || 0}</td>
-          <td>🪙 ${(u.coins || 0).toLocaleString()} / 💎 ${(u.diamonds || 0).toLocaleString()}</td>
-          <td style="font-size:11px; color:var(--muted); max-width:180px; word-break:break-all;">${(u.deviceKeys || []).join(', ') || '-'}</td>
-          <td style="display:flex; gap:5px; flex-wrap:wrap;">
-            <button class="${u.isBanned ? 'secondary' : 'danger'}" style="padding:5px 8px; font-size:11px;" onclick="quickToggleBan('${u.userId}', ${!u.isBanned})">${u.isBanned ? 'Unban' : 'Ban'}</button>
-            <button style="padding:5px 8px; font-size:11px; background:#19cc9d; color:#062119;" onclick="prefillWallet('${u.userId}', 'ADD')">➕ Coins</button>
-            <button class="danger" style="padding:5px 8px; font-size:11px;" onclick="prefillWallet('${u.userId}', 'DEDUCT')">➖ Coins</button>
-            <button class="warn" style="padding:5px 8px; font-size:11px;" onclick="prefillWallet('${u.userId}', 'SET')">🎯 Set</button>
-          </td>
-        </tr>
-      `).join('') || '<tr><td colspan="7" style="text-align:center;color:var(--muted);padding:16px;">No matching users found.</td></tr>';
+      uBody.innerHTML = list.map(u => {
+        const isRestr = Boolean(u.isRestricted && Number(u.restrictedUntilMs || 0) > Date.now());
+        const statusHtml = u.isBanned
+          ? '<span class="badge ban">BANNED</span>'
+          : (isRestr
+            ? `<span class="badge warn" style="background:#3d2f12;color:#ffd166;">🔒 24H LOCK (${fmtRem24h(u.restrictedUntilMs)})</span>`
+            : (u.isOnline ? '<span class="badge ok">ONLINE</span>' : '<span class="badge">OFFLINE</span>'));
+        return `
+          <tr>
+            <td><b>${u.userId}</b></td>
+            <td>${u.nickname || '-'}</td>
+            <td>${statusHtml}</td>
+            <td>Lv.${u.level || 0} / ✨${u.totalCharmPoints || 0}</td>
+            <td>🪙 ${(u.coins || 0).toLocaleString()} / 💎 ${(u.diamonds || 0).toLocaleString()}</td>
+            <td style="font-size:11px; color:var(--muted); max-width:180px; word-break:break-all;">${(u.deviceKeys || []).join(', ') || '-'}</td>
+            <td style="display:flex; gap:5px; flex-wrap:wrap;">
+              <button class="${isRestr ? 'secondary' : 'warn'}" style="padding:5px 8px; font-size:11px;" onclick="quickToggleRestrict('${u.userId}', ${!isRestr})">${isRestr ? '🔓 Unlock' : '🔒 24h Lock'}</button>
+              <button class="${u.isBanned ? 'secondary' : 'danger'}" style="padding:5px 8px; font-size:11px;" onclick="quickToggleBan('${u.userId}', ${!u.isBanned})">${u.isBanned ? 'Unban' : 'Ban'}</button>
+              <button style="padding:5px 8px; font-size:11px; background:#19cc9d; color:#062119;" onclick="prefillWallet('${u.userId}', 'ADD')">➕ Coins</button>
+              <button class="danger" style="padding:5px 8px; font-size:11px;" onclick="prefillWallet('${u.userId}', 'DEDUCT')">➖ Coins</button>
+              <button class="warn" style="padding:5px 8px; font-size:11px;" onclick="prefillWallet('${u.userId}', 'SET')">🎯 Set</button>
+            </td>
+          </tr>
+        `;
+      }).join('') || '<tr><td colspan="7" style="text-align:center;color:var(--muted);padding:16px;">No matching users found.</td></tr>';
     }
 
     function setWalletMode(mode) {
@@ -1444,6 +1497,27 @@
     async function quickToggleBan(uid, ban) {
       document.getElementById('banUserId').value = uid;
       await banUser(ban);
+    }
+
+    async function quickToggleRestrict(uid, restrict) {
+      try {
+        await api('/api/admin/users/restrict', 'POST', {
+          userId: uid,
+          restrict: Boolean(restrict),
+          hours: 24,
+          reason: restrict ? '24h Restricted by Admin (Greedy Baby & Room Listen Only)' : ''
+        });
+        showToast(restrict ? `User ${uid} locked for 24h (Greedy Baby Only)!` : `User ${uid} UNLOCKED!`);
+        loadAll();
+      } catch (e) { showToast(e.message, true); }
+    }
+
+    async function handleReportAction(reportId, action) {
+      try {
+        await api('/api/admin/reports/action', 'POST', { reportId, action });
+        showToast(action === 'RESTRICT_24H' ? 'Report verified: User locked for 24h!' : 'Report dismissed (No action taken).');
+        loadAll();
+      } catch (e) { showToast(e.message, true); }
     }
 
     async function banUser(ban) {
