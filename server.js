@@ -5579,6 +5579,9 @@ const magicBallManager = magicBallModule
       broadcastToRoom,
       firestoreStore,
       safeSend,
+      userKnownDevices,
+      deviceUserAccounts,
+      getRegisteredAccountsForDeviceKeys,
     })
   : null;
 

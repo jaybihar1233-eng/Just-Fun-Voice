@@ -109,10 +109,52 @@ function initMagicBallModule(ctx) {
     broadcastToRoom,
     firestoreStore,
     safeSend,
+    userKnownDevices,
+    deviceUserAccounts,
+    getRegisteredAccountsForDeviceKeys,
   } = ctx;
 
   // Anti-abuse global daily claim ledger: uid -> { dayKey, tasks: Set<taskId> }
   const globalUserClaimsByDay = new Map();
+
+  function checkUserMagicBallEligibility(room, uid) {
+    if (!room || !uid) return { eligible: false, reason: 'INVALID_ROOM' };
+    const cleanUid = String(uid).trim();
+    const hostUid = String(room.hostId || room.id || '').trim();
+    if (!cleanUid || cleanUid !== hostUid) {
+      return { eligible: false, reason: 'NOT_HOST' };
+    }
+    const prof = users.get(cleanUid);
+    if (prof?.lastIntegrity?.isClonedEnvironment) {
+      return { eligible: false, reason: 'CLONE_DETECTED' };
+    }
+    const devKeys = userKnownDevices ? Array.from(userKnownDevices.get(cleanUid) || []) : [];
+    if (devKeys.length > 0 && typeof getRegisteredAccountsForDeviceKeys === 'function') {
+      const accounts = getRegisteredAccountsForDeviceKeys(devKeys);
+      if (accounts.length > 0 && String(accounts[0].user8DigitId) !== cleanUid) {
+        return { eligible: false, reason: 'NOT_FIRST_DEVICE_ACCOUNT' };
+      }
+      if (deviceUserAccounts) {
+        const candidateIds = new Set();
+        for (const dk of devKeys) {
+          const s = deviceUserAccounts.get(dk);
+          if (s) s.forEach((id) => candidateIds.add(String(id)));
+        }
+        if (candidateIds.size > 1) {
+          const myCreated = Number(prof?.createdAtMs || Number.MAX_SAFE_INTEGER);
+          for (const otherId of candidateIds) {
+            if (otherId === cleanUid) continue;
+            const otherProf = users.get(otherId);
+            const otherCreated = Number(otherProf?.createdAtMs || 0);
+            if (otherCreated > 0 && (otherCreated < myCreated || (otherCreated === myCreated && otherId < cleanUid))) {
+              return { eligible: false, reason: 'NOT_FIRST_DEVICE_ACCOUNT' };
+            }
+          }
+        }
+      }
+    }
+    return { eligible: true, reason: 'ELIGIBLE' };
+  }
 
   function isNewUser(uid, nowMs = Date.now()) {
     const idStr = String(uid || '').trim();
@@ -286,6 +328,28 @@ function initMagicBallModule(ctx) {
     const mb = ensureMagicBallFresh(room, nowMs);
     const d = mb.daily;
     const uid = String(userId || '');
+    const elig = checkUserMagicBallEligibility(room, uid);
+    if (!elig.eligible) {
+      return {
+        type: 'MAGIC_BALL_STATE',
+        roomId: String(room.id),
+        hostId: String(room.hostId || room.id),
+        dayKey: d.dayKey,
+        isEligible: false,
+        ineligibleReason: elig.reason,
+        cumulativeBonusCoins: 0,
+        hostFivePercentBonusCoins: 0,
+        nextResetAtMs: getNextIstResetAtMs(nowMs),
+        serverNowMs: nowMs,
+        claimableCount: 0,
+        completedCount: 0,
+        totalCount: 22,
+        userMicSecondsToday: 0,
+        visitorsToday: 0,
+        tasks: [],
+      };
+    }
+
     const userClaimedSet = d.claimedTasksByUser.get(uid);
     const streakInfo = getConsecutiveDaysProgress(mb, nowMs);
     const userMicSec = Number(d.userMicSeconds.get(uid) || 0);
@@ -331,6 +395,8 @@ function initMagicBallModule(ctx) {
       roomId: String(room.id),
       hostId: String(room.hostId || room.id),
       dayKey: d.dayKey,
+      isEligible: true,
+      ineligibleReason: 'ELIGIBLE',
       cumulativeBonusCoins: Math.floor(Number(mb.cumulativeBonusCoins || 0)),
       hostFivePercentBonusCoins: Math.floor(Number(mb.hostFivePercentBonusTotal || 0)),
       nextResetAtMs: getNextIstResetAtMs(nowMs),
@@ -353,8 +419,10 @@ function initMagicBallModule(ctx) {
     if (!room || !room.activeClients) return;
     const nowMs = Date.now();
     syncRoomMicTimers(room, nowMs);
-    for (const [uid, clientWs] of room.activeClients.entries()) {
-      safeSend(clientWs, buildMagicBallPayload(room, uid, nowMs));
+    const hostUid = String(room.hostId || room.id || '');
+    if (hostUid && room.activeClients.has(hostUid)) {
+      const hostWs = room.activeClients.get(hostUid);
+      safeSend(hostWs, buildMagicBallPayload(room, hostUid, nowMs));
     }
   }
 
@@ -482,6 +550,21 @@ function initMagicBallModule(ctx) {
     }
 
     const nowMs = Date.now();
+    const elig = checkUserMagicBallEligibility(room, uid);
+    if (!elig.eligible) {
+      safeSend(ws, {
+        type: 'MAGIC_BALL_CLAIM_RESULT',
+        success: false,
+        roomId,
+        taskId,
+        error: elig.reason === 'NOT_FIRST_DEVICE_ACCOUNT'
+          ? 'Magic Ball is available only on the 1st ID of this device.'
+          : 'Magic Ball is available only to the Host in their own room.',
+      });
+      safeSend(ws, buildMagicBallPayload(room, uid, nowMs));
+      return;
+    }
+
     syncRoomMicTimers(room, nowMs);
     const mb = ensureMagicBallFresh(room, nowMs);
     const d = mb.daily;
