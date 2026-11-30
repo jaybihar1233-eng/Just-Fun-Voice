@@ -203,7 +203,7 @@ const PUBLIC_BASE_URL = String(
 // HIGH-SCALE ENGINE CONFIG (Zero-Cost Concurrency, Backpressure & CDN Caching)
 // ============================================================================
 const SCALE_CONFIG = {
-  MAX_VOICE_BUFFERED_BYTES: Number(process.env.MAX_VOICE_BUFFERED_BYTES || 32 * 1024), // 32 KB
+  MAX_VOICE_BUFFERED_BYTES: Number(process.env.MAX_VOICE_BUFFERED_BYTES || 128 * 1024), // 128 KB
   MAX_SOFT_BUFFERED_BYTES: Number(process.env.MAX_SOFT_BUFFERED_BYTES || 128 * 1024), // 128 KB
   MAX_FATAL_BUFFERED_BYTES: Number(process.env.MAX_FATAL_BUFFERED_BYTES || 1024 * 1024), // 1 MB
   MAX_ACTIVE_USERS_IN_SNAPSHOT: Number(process.env.MAX_ACTIVE_USERS_IN_SNAPSHOT || 60),
@@ -212,7 +212,7 @@ const SCALE_CONFIG = {
   ROOM_COALESCE_THRESHOLD: Number(process.env.ROOM_COALESCE_THRESHOLD || 15),
   ROOM_COALESCE_MS: Number(process.env.ROOM_COALESCE_MS || 65),
   WS_CONTROL_LIMIT_PER_SEC: Number(process.env.WS_CONTROL_LIMIT_PER_SEC || 50),
-  WS_VOICE_LIMIT_PER_SEC: Number(process.env.WS_VOICE_LIMIT_PER_SEC || 140),
+  WS_VOICE_LIMIT_PER_SEC: Number(process.env.WS_VOICE_LIMIT_PER_SEC || 200),
   MEDIA_BINARY_CACHE_MAX: Number(process.env.MEDIA_BINARY_CACHE_MAX || 250),
 };
 
@@ -5899,6 +5899,7 @@ wss.on('connection', (ws, req) => {
   homeSubscribers.add(ws);
 
   // Immediately push live rooms list + authoritative dynamic catalogs on connect
+  safeSend(ws, { type: 'SERVER_CAPABILITIES', binaryVoice: true });
   safeSend(ws, { type: 'LIVE_ROOMS_UPDATE', serverNowMs: Date.now(), rooms: getLiveRoomsSummary(SCALE_CONFIG.MAX_LIVE_ROOMS_PUSH) }, 'low');
   safeSend(ws, buildDynamicCatalogPayload());
   globalRocketBroadcast?.pushActiveBroadcasts(ws);
@@ -5907,8 +5908,87 @@ wss.on('connection', (ws, req) => {
     meta.missedPings = 0;
   });
 
-  ws.on('message', (rawBuffer) => {
+  ws.on('message', (rawBuffer, isBinary) => {
     meta.missedPings = 0;
+
+    // Fast path for JFV1 binary HD voice/music frames (zero JSON/Base64 overhead)
+    if (
+      isBinary ||
+      (Buffer.isBuffer(rawBuffer) &&
+        rawBuffer.length >= 14 &&
+        rawBuffer[0] === 0x4a &&
+        rawBuffer[1] === 0x46 &&
+        rawBuffer[2] === 0x56 &&
+        rawBuffer[3] === 0x01)
+    ) {
+      const buf = Buffer.isBuffer(rawBuffer) ? rawBuffer : Buffer.from(rawBuffer);
+      if (buf.length < 14 || buf[0] !== 0x4a || buf[1] !== 0x46 || buf[2] !== 0x56 || buf[3] !== 0x01) return;
+      const nowBinMs = Date.now();
+      if (nowBinMs - meta.rateWindowMs >= 1000) {
+        meta.rateWindowMs = nowBinMs;
+        meta.controlCount = 0;
+        meta.voiceCount = 0;
+      }
+      meta.voiceCount += 1;
+      if (meta.voiceCount > SCALE_CONFIG.WS_VOICE_LIMIT_PER_SEC) {
+        scaleMetrics.rateLimitedMessages += 1;
+        return;
+      }
+      let p = 10;
+      const roomLen = buf[p++];
+      if (roomLen <= 0 || p + roomLen >= buf.length) return;
+      const binRoomId = buf.toString('utf8', p, p + roomLen);
+      p += roomLen;
+      const senderLen = buf[p++];
+      if (senderLen <= 0 || p + senderLen >= buf.length) return;
+      const binSenderId = buf.toString('utf8', p, p + senderLen);
+      p += senderLen;
+      const headerPrefixEnd = p;
+      if (p >= buf.length) return;
+      const targetCount = buf[p++];
+      let targets = null;
+      if (targetCount !== 0xff) {
+        targets = [];
+        for (let i = 0; i < targetCount; i += 1) {
+          if (p >= buf.length) return;
+          const tLen = buf[p++];
+          if (tLen <= 0 || p + tLen > buf.length) return;
+          targets.push(buf.toString('utf8', p, p + tLen));
+          p += tLen;
+        }
+      }
+      if (p >= buf.length) return;
+      const room = rooms.get(binRoomId);
+      if (!room) return;
+      const voiceUid = String(binSenderId || meta.userId || '');
+      if (voiceUid && isUserRestricted(voiceUid)) return;
+      if (voiceUid) userLastMicSpokeAt.set(voiceUid, nowBinMs);
+      let outBuf;
+      if (targetCount === 0xff) {
+        outBuf = buf;
+      } else {
+        const audioLen = buf.length - p;
+        outBuf = Buffer.allocUnsafe(headerPrefixEnd + 1 + audioLen);
+        buf.copy(outBuf, 0, 0, headerPrefixEnd);
+        outBuf[headerPrefixEnd] = 0xff;
+        buf.copy(outBuf, headerPrefixEnd + 1, p, buf.length);
+      }
+      if (Array.isArray(targets)) {
+        for (const targetId of targets) {
+          if (targetId === binSenderId) continue;
+          const targetWs = room.activeClients.get(targetId);
+          sendWithBackpressure(targetWs, outBuf, 'voice');
+        }
+      } else {
+        const excludeUid = binSenderId || meta.userId;
+        for (const [uid, clientWs] of room.activeClients.entries()) {
+          if (excludeUid && uid === excludeUid) continue;
+          sendWithBackpressure(clientWs, outBuf, 'voice');
+        }
+      }
+      return;
+    }
+
     let msg;
     try {
       msg = JSON.parse(rawBuffer.toString());
@@ -5943,6 +6023,7 @@ wss.on('connection', (ws, req) => {
         safeSend(ws, {
           type: 'PONG',
           ts: Date.now(),
+          binaryVoice: true,
           clientSentElapsedMs: Number(msg.clientSentElapsedMs || 0),
         });
         break;
