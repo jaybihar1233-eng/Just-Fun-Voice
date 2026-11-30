@@ -1189,8 +1189,12 @@
           ? d.storeCatalog.map(item => `<option value="${item.id}">[${item.category}] ${item.name} (${item.id})</option>`).join('')
           : '<option value="">-- No Store Items Uploaded Yet --</option>';
         document.getElementById('storeTableBody').innerHTML = (d.storeCatalog || []).map(item => {
-          const thumb = item.iconUrl
-            ? `<img src="${item.iconUrl}" style="width:44px;height:44px;object-fit:cover;border-radius:8px;border:1px solid var(--border);"/>`
+          const derivedPoster = (!item.iconUrl && item.animationUrl && /res\.cloudinary\.com/i.test(item.animationUrl) && /\/video\/upload\//i.test(item.animationUrl))
+            ? item.animationUrl.split('?')[0].replace(/\/video\/upload\/(?!so_)/i, '/video/upload/so_auto,w_240,c_limit,q_auto/').replace(/\.(mp4|webm|mov|mkv|m4v|3gp)$/i, '.png')
+            : '';
+          const resolvedThumb = item.iconUrl || derivedPoster;
+          const thumb = resolvedThumb
+            ? `<img src="${resolvedThumb}" style="width:44px;height:44px;object-fit:contain;border-radius:8px;border:1px solid var(--border);background:#0f162a;"/>`
             : `<span style="font-size:11px;color:var(--muted);">No Image</span>`;
           const modeLabel = item.unlockMode === 'ADMIN_ONLY'
             ? '👑 Admin Grant Only'

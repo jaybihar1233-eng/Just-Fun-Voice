@@ -2666,7 +2666,13 @@ function resolveUserEquippedVehicleEntry(uid) {
   const spec = vehicleId ? STORE_CATALOG[vehicleId] : null;
   if (!spec) return null;
   const videoUrl = String(spec.animationUrl || '').trim();
-  const iconUrl = String(spec.iconUrl || '').trim();
+  let iconUrl = String(spec.iconUrl || '').trim();
+  if (!iconUrl && videoUrl && /res\.cloudinary\.com/i.test(videoUrl) && /\/video\/upload\//i.test(videoUrl)) {
+    const cleanNoQuery = videoUrl.split('?')[0];
+    iconUrl = cleanNoQuery
+      .replace(/\/video\/upload\/(?!so_)/i, '/video/upload/so_auto,w_480,c_limit,q_auto/')
+      .replace(/\.(mp4|webm|mov|mkv|m4v|3gp)$/i, '.png');
+  }
   if (!videoUrl && !iconUrl) return null;
   const validModes = new Set(['FULLSCREEN', 'CENTER', 'LOWER', 'DRIVE_ACROSS']);
   const rawMode = String(spec.entryDisplayMode || 'FULLSCREEN').trim().toUpperCase();
@@ -3097,6 +3103,14 @@ const SERVER_OTHER_APP_SUBS = [
 function checkAbuseOrOtherAppText(text) {
   const raw = String(text || '').trim();
   if (!raw) return { blocked: false, reason: null, snippet: '' };
+  // Never run text profanity / other-app regex on encoded Base64 image payloads
+  if (
+    raw.startsWith('[CHAT_IMAGE_B64:') ||
+    raw.startsWith('data:image/') ||
+    raw.startsWith('base64://')
+  ) {
+    return { blocked: false, reason: null, snippet: '' };
+  }
   const rawLower = raw.replace(/[\u200B-\u200D\uFEFF]/g, '').toLowerCase();
   const leet = rawLower
     .replace(/[@4]/g, 'a')
@@ -5932,9 +5946,11 @@ wss.on('connection', (ws, req) => {
         const mergedEquippedMedals = rawEquippedSource
           .filter((mid) => isActiveCatalogMedal(mid) && unlockedMedalSet.has(mid))
           .slice(0, 10);
-        const mergedPhotos = Array.isArray(profile.photos) && profile.photos.length > 0
+        const mergedPhotos = profile.photosExplicit === true && Array.isArray(profile.photos)
           ? profile.photos.slice(0, 4)
-          : (Array.isArray(existing.photos) ? existing.photos.slice(0, 4) : []);
+          : (Array.isArray(profile.photos) && profile.photos.length > 0
+            ? profile.photos.slice(0, 4)
+            : (Array.isArray(existing.photos) ? existing.photos.slice(0, 4) : []));
         const incomingAvatar = profile.avatarUri !== undefined ? String(profile.avatarUri || '') : undefined;
         const safeAvatarUri =
           incomingAvatar !== undefined && incomingAvatar !== '' && !incomingAvatar.includes('/api/media/')
@@ -7179,12 +7195,17 @@ wss.on('connection', (ws, req) => {
           const eqEntry = resolveUserEquippedVehicleEntry(userId);
           if (eqEntry) {
             const uProfile = users.get(String(userId));
-            const rawEntryAvatar = String(uProfile?.avatarUri || hostAvatarUri || '');
+            const rawEntryAvatar = String(
+              uProfile?.avatarUri || (isHost ? hostAvatarUri : '') || msg.userAvatarUri || ''
+            );
+            const resolvedEntryName = String(
+              uProfile?.nickname || (isHost ? hostName : '') || msg.userName || `User ${userId}`
+            );
             broadcastToRoom(room, {
               type: 'ROOM_ENTRY_EFFECT',
               roomId: String(roomId),
               userId: String(userId),
-              userName: String(uProfile?.nickname || hostName || `User ${userId}`),
+              userName: resolvedEntryName,
               userAvatarUri: toLightweightMediaUrl(rawEntryAvatar, 'avatar', userId),
               userLevel: Number(uProfile?.level || 0),
               ...eqEntry,
@@ -7335,21 +7356,27 @@ wss.on('connection', (ws, req) => {
           break;
         }
         if (!isSystemOrEnter && message.message) {
-          const chk = checkAbuseOrOtherAppText(message.message);
-          if (chk.blocked) {
-            recordUserActivity(msgSenderId, 'BLOCKED_VIOLATION', message.message, `ROOM:${roomId}`);
-            safeSend(ws, {
-              type: 'ACCOUNT_RESTRICTED_ACTION',
-              userId: msgSenderId,
-              action: 'Room Chat',
-              restrictedUntilMs: 0,
-              message: chk.reason === 'PROFANITY_BLOCKED'
-                ? '⚠️ Room chat mein gali-galoch ya galat bhasha likhna mana hai!'
-                : '⚠️ Room chat mein dusre app ka naam, link ya number share karna mana hai!',
-            });
-            break;
+          const rawMsgText = String(message.message || '').trim();
+          const isChatImage = rawMsgText.startsWith('[CHAT_IMAGE_B64:');
+          if (isChatImage) {
+            recordUserActivity(msgSenderId, 'ROOM_CHAT', '[Chat Photo]', roomId);
+          } else {
+            const chk = checkAbuseOrOtherAppText(rawMsgText);
+            if (chk.blocked) {
+              recordUserActivity(msgSenderId, 'BLOCKED_VIOLATION', rawMsgText, `ROOM:${roomId}`);
+              safeSend(ws, {
+                type: 'ACCOUNT_RESTRICTED_ACTION',
+                userId: msgSenderId,
+                action: 'Room Chat',
+                restrictedUntilMs: 0,
+                message: chk.reason === 'PROFANITY_BLOCKED'
+                  ? '⚠️ Room chat mein gali-galoch ya galat bhasha likhna mana hai!'
+                  : '⚠️ Room chat mein dusre app ka naam, link ya number share karna mana hai!',
+              });
+              break;
+            }
+            recordUserActivity(msgSenderId, 'ROOM_CHAT', rawMsgText, roomId);
           }
-          recordUserActivity(msgSenderId, 'ROOM_CHAT', message.message, roomId);
         }
         const knownSender = message.senderId ? users.get(message.senderId) : null;
         const resolvedAvatar = message.senderAvatarUri || (knownSender && knownSender.avatarUri) || '';
