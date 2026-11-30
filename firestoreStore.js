@@ -259,6 +259,9 @@ function serializeRoomDoc(roomId) {
     hostName: room.hostName,
     hostAvatarUri: capString(room.hostAvatarUri || '', 160000),
     themeDrawableResId: Number(room.themeDrawableResId || 0),
+    roomThemeItemId: String(room.roomThemeItemId || ''),
+    roomThemeUrl: capString(room.roomThemeUrl || '', 2048),
+    roomThemeName: String(room.roomThemeName || ''),
     isAdminChatOnly: Boolean(room.isAdminChatOnly),
     chatClearedAt: Number(room.chatClearedAt || 0),
     roomPassword: String(room.roomPassword || ''),
@@ -523,12 +526,14 @@ function applyHydratedUser(doc) {
     });
     r.userStoreInventories.set(uid, {
       items: itemsMap,
-      equipped: doc.storeInventory.equipped || {
+      equipped: {
         VEHICLE: null,
+        THEME: null,
         FRAME: null,
         BUBBLE: null,
         MIC_WAVE: null,
         SPECIAL_ID: null,
+        ...(doc.storeInventory.equipped || {}),
       },
     });
   }
@@ -595,6 +600,9 @@ function applyHydratedRoom(doc) {
     hostName: doc.hostName,
     hostAvatarUri: doc.hostAvatarUri,
     themeDrawableResId: doc.themeDrawableResId,
+    roomThemeItemId: doc.roomThemeItemId || '',
+    roomThemeUrl: doc.roomThemeUrl || '',
+    roomThemeName: doc.roomThemeName || '',
     roomPassword: doc.roomPassword,
     categoryTag: doc.categoryTag,
     countryName: doc.countryName,

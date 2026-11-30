@@ -595,6 +595,9 @@ function pruneAndSyncUserStore(uid, nowMs = Date.now()) {
     const eqVehicleSpec = eqVehicleId ? STORE_CATALOG[eqVehicleId] : null;
     const eqThemeId = inv.equipped.THEME || '';
     const eqThemeSpec = eqThemeId ? STORE_CATALOG[eqThemeId] : null;
+    const eqThemeAnim = eqThemeSpec ? String(eqThemeSpec.animationUrl || '').trim() : '';
+    const isThemeVideoAnim = /\.(mp4|webm|mov|mkv)(\?|$)/i.test(eqThemeAnim) || eqThemeAnim.includes('/video/upload/') || eqThemeAnim.startsWith('data:video');
+    const eqThemeMediaUrl = eqThemeSpec ? ((!isThemeVideoAnim && eqThemeAnim) ? eqThemeAnim : String(eqThemeSpec.iconUrl || '').trim()) : '';
     const eqSidId = inv.equipped.SPECIAL_ID || '';
     const eqSidSpec = eqSidId ? STORE_CATALOG[eqSidId] : null;
     prof.equippedFrameId = eqFrameId;
@@ -603,7 +606,7 @@ function pruneAndSyncUserStore(uid, nowMs = Date.now()) {
     prof.equippedVehicleId = eqVehicleId;
     prof.equippedVehicleName = eqVehicleSpec ? eqVehicleSpec.name : '';
     prof.equippedThemeId = eqThemeId;
-    prof.equippedThemeUrl = eqThemeSpec ? (eqThemeSpec.iconUrl || '') : '';
+    prof.equippedThemeUrl = eqThemeMediaUrl;
     prof.equippedBubbleId = inv.equipped.BUBBLE || '';
     prof.equippedMicWaveId = inv.equipped.MIC_WAVE || '';
     prof.equippedSpecialId = eqSidSpec ? eqSidSpec.specialIdNumber : '';
@@ -2552,6 +2555,9 @@ function getOrCreateRoom(roomId, init = {}) {
       isHostOnOtherSeat: false,
       isHostMuted: false,
       themeDrawableResId: init.themeDrawableResId || 0,
+      roomThemeItemId: String(init.roomThemeItemId || ''),
+      roomThemeUrl: String(init.roomThemeUrl || ''),
+      roomThemeName: String(init.roomThemeName || ''),
       isAdminChatOnly: false,
       chatClearedAt: 0,
       roomPassword: init.roomPassword || '',
@@ -2693,6 +2699,53 @@ function resolveUserEquippedFrameMedia(uid) {
   return { url, scale };
 }
 
+function resolveUserEquippedThemeMedia(uid) {
+  if (!uid) return { itemId: '', url: '', name: '' };
+  const uidStr = String(uid);
+  const inv = userStoreInventories.get(uidStr);
+  const prof = users.get(uidStr);
+  const themeId = inv ? (inv.equipped?.THEME || '') : (prof?.equippedThemeId || '');
+  const spec = themeId ? STORE_CATALOG[themeId] : null;
+  if (!spec) return { itemId: '', url: '', name: '' };
+  const anim = String(spec.animationUrl || '').trim();
+  const isVideo = /\.(mp4|webm|mov|mkv)(\?|$)/i.test(anim) || anim.includes('/video/upload/') || anim.startsWith('data:video');
+  const url = (!isVideo && anim) ? anim : String(spec.iconUrl || '').trim();
+  return {
+    itemId: String(spec.id || themeId),
+    url,
+    name: String(spec.name || 'Store Theme'),
+  };
+}
+
+function syncEquippedThemeToHostRooms(uid, broadcastNow = true) {
+  if (!uid) return [];
+  const uidStr = String(uid);
+  const resolved = resolveUserEquippedThemeMedia(uidStr);
+  const updatedRoomIds = [];
+  for (const room of rooms.values()) {
+    const hostUid = String(room.hostId || room.id || '');
+    if (hostUid !== uidStr && String(room.id || '') !== uidStr) continue;
+    const changed =
+      String(room.roomThemeItemId || '') !== resolved.itemId ||
+      String(room.roomThemeUrl || '') !== resolved.url ||
+      String(room.roomThemeName || '') !== resolved.name;
+    if (!changed) continue;
+    room.roomThemeItemId = resolved.itemId;
+    room.roomThemeUrl = resolved.url;
+    room.roomThemeName = resolved.name;
+    if (!resolved.itemId) {
+      room.themeDrawableResId = 0;
+    }
+    room.updatedAt = Date.now();
+    firestoreStore.markRoomDirty(room.id);
+    updatedRoomIds.push(room.id);
+    if (broadcastNow && room.activeClients && room.activeClients.size > 0) {
+      broadcastToRoom(room, buildRoomSnapshot(room));
+    }
+  }
+  return updatedRoomIds;
+}
+
 function resolveUserEquippedVehicleEntry(uid) {
   if (!uid) return null;
   const inv = userStoreInventories.get(String(uid));
@@ -2726,6 +2779,17 @@ function resolveUserEquippedVehicleEntry(uid) {
 function buildRoomSnapshot(room) {
   const hostUid = room.hostId || room.id;
   const hostFrame = resolveUserEquippedFrameMedia(hostUid);
+  const hostHasInv = userStoreInventories.has(String(hostUid));
+  const hostStoreTheme = resolveUserEquippedThemeMedia(hostUid);
+  const effectiveRoomThemeItemId = hostHasInv
+    ? hostStoreTheme.itemId
+    : (hostStoreTheme.itemId || String(room.roomThemeItemId || ''));
+  const effectiveRoomThemeUrl = hostHasInv
+    ? hostStoreTheme.url
+    : (hostStoreTheme.url || String(room.roomThemeUrl || ''));
+  const effectiveRoomThemeName = hostHasInv
+    ? hostStoreTheme.name
+    : (hostStoreTheme.name || String(room.roomThemeName || ''));
   const enrichedSeats = Array.isArray(room.seats)
     ? room.seats.map((seat) => {
         if (!seat || !seat.occupiedUserId) return seat;
@@ -2776,6 +2840,9 @@ function buildRoomSnapshot(room) {
       isHostOnOtherSeat: room.isHostOnOtherSeat,
       isHostMuted: room.isHostMuted,
       themeDrawableResId: room.themeDrawableResId,
+      roomThemeItemId: effectiveRoomThemeItemId,
+      roomThemeUrl: effectiveRoomThemeUrl,
+      roomThemeName: effectiveRoomThemeName,
       isAdminChatOnly: room.isAdminChatOnly,
       chatClearedAt: room.chatClearedAt,
       isLockedRoom: Boolean(room.roomPassword),
@@ -7231,6 +7298,7 @@ wss.on('connection', (ws, req) => {
           if (hostAvatarUri && !String(hostAvatarUri).includes('/api/media/')) {
             room.hostAvatarUri = hostAvatarUri;
           }
+          syncEquippedThemeToHostRooms(userId, false);
         }
 
         const wasAlreadyInRoom = room.activeClients.has(userId);
@@ -7386,6 +7454,9 @@ wss.on('connection', (ws, req) => {
           'isHostOnOtherSeat',
           'isHostMuted',
           'themeDrawableResId',
+          'roomThemeItemId',
+          'roomThemeUrl',
+          'roomThemeName',
           'isAdminChatOnly',
           'chatClearedAt',
           'roomPassword',
@@ -8038,8 +8109,13 @@ wss.on('connection', (ws, req) => {
         grantUserExp(uid, expGained, 'STORE_BUY');
         firestoreStore.markUserDirty(uid);
 
+        let syncedThemeRoomIds = [];
+        if (itemSpec.category === 'THEME' && equipImmediately) {
+          syncedThemeRoomIds = syncEquippedThemeToHostRooms(uid, true);
+        }
+
         const activeRoomId = findUserActiveRoomId(uid);
-        if (activeRoomId && rooms.has(activeRoomId)) {
+        if (activeRoomId && rooms.has(activeRoomId) && !syncedThemeRoomIds.includes(activeRoomId)) {
           broadcastToRoom(rooms.get(activeRoomId), buildRoomSnapshot(rooms.get(activeRoomId)));
         }
 
@@ -8254,6 +8330,11 @@ wss.on('connection', (ws, req) => {
         pruneAndSyncUserStore(uid, nowMs);
         firestoreStore.markUserDirty(uid);
 
+        let syncedThemeRoomIds = [];
+        if (itemSpec.category === 'THEME') {
+          syncedThemeRoomIds = syncEquippedThemeToHostRooms(uid, true);
+        }
+
         const activeRoomId = findUserActiveRoomId(uid);
         if (activeRoomId && rooms.has(activeRoomId)) {
           const activeRoom = rooms.get(activeRoomId);
@@ -8265,7 +8346,9 @@ wss.on('connection', (ws, req) => {
                 : s
             );
           }
-          broadcastToRoom(activeRoom, buildRoomSnapshot(activeRoom));
+          if (!syncedThemeRoomIds.includes(activeRoomId)) {
+            broadcastToRoom(activeRoom, buildRoomSnapshot(activeRoom));
+          }
         }
 
         safeSend(ws, buildStoreStatePayload(uid, integrity));
