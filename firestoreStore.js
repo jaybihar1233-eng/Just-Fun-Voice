@@ -307,6 +307,7 @@ function serializeRoomDoc(roomId) {
       ...m,
       avatarUri: m.avatarUri && String(m.avatarUri).startsWith('http') ? m.avatarUri : '',
     })),
+    magicBall: stateRefs.serializeRoomMagicBall ? stateRefs.serializeRoomMagicBall(room) : null,
     updatedAtMs: Date.now(),
   };
 }
@@ -625,6 +626,9 @@ function applyHydratedRoom(doc) {
     if (Array.isArray(doc.rocketState.history)) {
       room.rocketState.history = doc.rocketState.history;
     }
+  }
+  if (doc.magicBall && typeof r.hydrateRoomMagicBall === 'function') {
+    r.hydrateRoomMagicBall(room, doc.magicBall);
   }
 }
 

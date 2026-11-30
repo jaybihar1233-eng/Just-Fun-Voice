@@ -47,6 +47,20 @@ try {
     }
   }
 }
+let magicBallModule;
+try {
+  magicBallModule = require('./modules/magicBallModule');
+} catch (_) {
+  try {
+    magicBallModule = require('./backend/modules/magicBallModule');
+  } catch (__) {
+    try {
+      magicBallModule = require('./magicBallModule');
+    } catch (___) {
+      magicBallModule = null;
+    }
+  }
+}
 let firestoreStore;
 try {
   firestoreStore = require('./firestoreStore');
@@ -1203,6 +1217,24 @@ function buildUserSummary(u, viewerId = '') {
   const viewerFollowingSet = viewerId ? userFollowing.get(String(viewerId)) : null;
   const viewerBlockedMap = viewerId ? blockedUsers.get(String(viewerId)) : null;
 
+  const inv = pruneAndSyncUserStore(uid);
+  const activeOwnedEntries = Array.from(inv.items.values())
+    .sort((a, b) => Number(b.purchasedAtMs || 0) - Number(a.purchasedAtMs || 0));
+  const ownedFrameIds = Array.from(
+    new Set(
+      activeOwnedEntries
+        .filter((entry) => (entry.category || STORE_CATALOG[entry.itemId]?.category) === 'FRAME')
+        .map((entry) => entry.itemId)
+    )
+  );
+  const ownedVehicleIds = Array.from(
+    new Set(
+      activeOwnedEntries
+        .filter((entry) => (entry.category || STORE_CATALOG[entry.itemId]?.category) === 'VEHICLE')
+        .map((entry) => entry.itemId)
+    )
+  );
+
   return {
     userId: uid,
     user8DigitId: u.user8DigitId || uid,
@@ -1223,6 +1255,8 @@ function buildUserSummary(u, viewerId = '') {
     equippedFrameId: u.equippedFrameId || '',
     equippedVehicleId: u.equippedVehicleId || '',
     equippedVehicleName: u.equippedVehicleName || '',
+    ownedFrameIds,
+    ownedVehicleIds,
     equippedBubbleId: u.equippedBubbleId || '',
     equippedMicWaveId: u.equippedMicWaveId || '',
     equippedSpecialId: u.equippedSpecialId || '',
@@ -5532,6 +5566,22 @@ const catalogManager = storeAndMedalCatalogModule
     })
   : null;
 
+const magicBallManager = magicBallModule
+  ? magicBallModule.initMagicBallModule({
+      users,
+      rooms,
+      userLevels,
+      greedyUserBalances,
+      getOrInitGreedyBalance,
+      recordWalletTx,
+      pushWalletSyncToUser,
+      sendToUser,
+      broadcastToRoom,
+      firestoreStore,
+      safeSend,
+    })
+  : null;
+
 app.post('/api/admin/broadcast', requireAdminAuth, (req, res) => {
   const targetUserId = String(req.body.targetUserId || '').trim();
   const title = String(req.body.title || 'Official Notice').trim();
@@ -6202,6 +6252,15 @@ wss.on('connection', (ws, req) => {
         pushSocialSyncToUser(targetUserId);
         firestoreStore.markUserDirty(fromUserId);
         firestoreStore.markUserDirty(targetUserId);
+        if (magicBallManager && isNewUniqueFollower) {
+          const activeFollowRoom = (msg.roomId && rooms.get(String(msg.roomId))) || (meta.roomId && rooms.get(String(meta.roomId))) || null;
+          magicBallManager.onUserFollowed({
+            room: activeFollowRoom,
+            fromUserId,
+            targetUserId,
+            isNewUniqueFollower,
+          });
+        }
         break;
       }
 
@@ -7032,6 +7091,12 @@ wss.on('connection', (ws, req) => {
             });
             broadcastToRoom(room, buildContributionsPayload(room));
             broadcastToRoom(room, buildRoomSnapshot(room));
+            magicBallManager?.onGiftSent({
+              room,
+              fromUserId,
+              uniqueTargets,
+              giftCount: Number(msg.giftCount || 1),
+            });
           }
         }
         break;
@@ -7189,6 +7254,7 @@ wss.on('connection', (ws, req) => {
         globalRocketBroadcast?.pushActiveBroadcasts(ws);
         broadcastLiveRoomsToHome();
         if (catalogManager) catalogManager.onRoomJoined(userId, roomId);
+        magicBallManager?.onRoomJoined(room, userId);
 
         // Broadcast live Room Entry Animation to all participants when user enters with an equipped Vehicle
         if (!wasAlreadyInRoom) {
@@ -7295,6 +7361,7 @@ wss.on('connection', (ws, req) => {
 
         room.updatedAt = Date.now();
         broadcastToRoom(room, buildRoomSnapshot(room));
+        magicBallManager?.onSeatsUpdated(room);
         break;
       }
 
@@ -7430,6 +7497,24 @@ wss.on('connection', (ws, req) => {
         const { roomId, toPeerId } = msg;
         const room = rooms.get(roomId);
         if (!room) break;
+        if (msg.signalType === 'FAST_SEAT' && typeof msg.payload === 'string' && magicBallManager) {
+          try {
+            const seatEv = JSON.parse(msg.payload);
+            if (seatEv && seatEv.op === 'SEAT_INVITE_ACCEPT') {
+              magicBallManager.onSeatInviteAccepted({
+                room,
+                inviterId: seatEv.inviterId || '',
+                inviteeId: seatEv.u || meta.userId || '',
+              });
+            } else if (seatEv && seatEv.op === 'INVITE' && seatEv.tid) {
+              magicBallManager.onSeatInviteAccepted({
+                room,
+                inviterId: seatEv.u || meta.userId || '',
+                inviteeId: seatEv.tid,
+              });
+            }
+          } catch (_) {}
+        }
         if (toPeerId && toPeerId !== 'ALL') {
           const targetWs = room.activeClients.get(toPeerId);
           safeSend(targetWs, msg);
@@ -8723,6 +8808,9 @@ wss.on('connection', (ws, req) => {
       }
 
       default: {
+        if (magicBallManager && magicBallManager.handleSocketMessage(ws, msg, meta)) {
+          break;
+        }
         if (profileAndMedals && typeof profileAndMedals.handleSocketMessage === 'function') {
           profileAndMedals.handleSocketMessage(ws, msg, meta);
         }
@@ -8788,6 +8876,8 @@ firestoreStore.bindStateRefs({
   DYNAMIC_MEDALS_CATALOG,
   DYNAMIC_EVENTS_CATALOG,
   bannedUserIds,
+  serializeRoomMagicBall: (room) => magicBallManager?.serializeRoomMagicBall?.(room) || null,
+  hydrateRoomMagicBall: (room, saved) => magicBallManager?.hydrateRoomMagicBall?.(room, saved),
   getGiftsCustomizedByAdmin: () => giftsCustomizedByAdmin,
   getStoreCustomizedByAdmin: () => storeCustomizedByAdmin,
   getGreedyDayIndex: () => greedyDayIndex,
