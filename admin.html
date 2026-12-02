@@ -148,7 +148,7 @@
   <header>
     <div class="brand">⚡ JustFun Master Admin Panel (Real-Time API)</div>
     <div class="auth-bar">
-      <input type="text" id="adminServerUrl" placeholder="Backend Server URL" value="https://just-fun-voice-qecg.onrender.com" style="min-width:240px;" />
+      <input type="text" id="adminServerUrl" placeholder="Backend Server URL" value="http://130.210.107.59:8080" style="min-width:240px;" />
       <input type="password" id="adminKey" placeholder="Admin Secret Key" value="justfun-admin-2026" />
       <button onclick="loadAll()">🔄 Sync Live State</button>
     </div>
@@ -986,7 +986,7 @@
   <script>
     (function initDefaultServerUrl() {
       const urlInput = document.getElementById('adminServerUrl');
-      if (urlInput && window.location && window.location.origin && window.location.origin.includes('onrender.com')) {
+      if (urlInput && window.location && window.location.origin && /^https?:\/\//i.test(window.location.origin)) {
         urlInput.value = window.location.origin;
       }
     })();
@@ -994,7 +994,7 @@
     function getServerBaseUrl() {
       const el = document.getElementById('adminServerUrl');
       const raw = el ? el.value.trim().replace(/\/+$/, '') : '';
-      return raw || 'https://just-fun-voice-qecg.onrender.com';
+      return raw || 'http://130.210.107.59:8080';
     }
 
     function getSecret() {

@@ -194,7 +194,7 @@ const PORT = process.env.PORT || 8080;
 const PUBLIC_BASE_URL = String(
   process.env.PUBLIC_BASE_URL ||
     process.env.RENDER_EXTERNAL_URL ||
-    'https://just-fun-voice-qecg.onrender.com'
+    'http://130.210.107.59:8080'
 )
   .trim()
   .replace(/\/+$/, '');
