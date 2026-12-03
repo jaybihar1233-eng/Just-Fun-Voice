@@ -20,6 +20,7 @@ let dirtyGlobal = false;
 
 let flushTimer = null;
 let isFlushing = false;
+let pendingReflush = false;
 
 function encodeDocId(rawKey) {
   return Buffer.from(String(rawKey || ''), 'utf8').toString('base64url').slice(0, 450) || '_';
@@ -395,8 +396,16 @@ async function writeLocalAsyncSnapshot() {
   if (!stateRefs) return;
   try {
     const r = stateRefs;
+    const allUserIds = Array.from(
+      new Set([
+        ...r.users.keys(),
+        ...r.userStoreInventories.keys(),
+        ...r.greedyUserBalances.keys(),
+        ...r.userLevels.keys(),
+      ])
+    );
     const out = {
-      users: Array.from(r.users.keys()).map((uid) => serializeUserDoc(uid)).filter(Boolean),
+      users: allUserIds.map((uid) => serializeUserDoc(uid)).filter(Boolean),
       rooms: Array.from(r.rooms.keys()).map((rid) => serializeRoomDoc(rid)).filter(Boolean),
       devices: Array.from(
         new Set([
@@ -421,11 +430,16 @@ async function writeLocalAsyncSnapshot() {
 }
 
 async function flushDirtyState() {
-  if (!stateRefs || isFlushing) return;
+  if (!stateRefs) return;
+  if (isFlushing) {
+    pendingReflush = true;
+    return;
+  }
   if (!dirtyUsers.size && !dirtyRooms.size && !dirtyDevices.size && !dirtyDms.size && !dirtyGlobal) {
     return;
   }
   isFlushing = true;
+  pendingReflush = false;
   try {
     const ops = [];
 
@@ -457,6 +471,7 @@ async function flushDirtyState() {
       if (data && db) ops.push({ ref: db.collection('dm_threads').doc(encodeDocId(tk)), data });
     }
 
+    const hadDirtyGlobal = dirtyGlobal;
     if (dirtyGlobal) {
       dirtyGlobal = false;
       const data = serializeGlobalDoc();
@@ -472,6 +487,9 @@ async function flushDirtyState() {
         }
         await batch.commit();
       }
+      if (hadDirtyGlobal) {
+        await writeLocalAsyncSnapshot();
+      }
     } else {
       await writeLocalAsyncSnapshot();
     }
@@ -480,6 +498,17 @@ async function flushDirtyState() {
     await writeLocalAsyncSnapshot();
   } finally {
     isFlushing = false;
+    if (
+      pendingReflush ||
+      dirtyUsers.size ||
+      dirtyRooms.size ||
+      dirtyDevices.size ||
+      dirtyDms.size ||
+      dirtyGlobal
+    ) {
+      pendingReflush = false;
+      scheduleFlush(300);
+    }
   }
 }
 

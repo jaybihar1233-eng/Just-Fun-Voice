@@ -225,6 +225,7 @@ async function uploadBufferToCloudinaryScoped({ buffer, kind = 'icon', scope = '
     else if (contentType.includes('gif')) ext = 'gif';
     else if (contentType.includes('jpeg') || contentType.includes('jpg')) ext = 'jpg';
     else if (contentType.includes('webm')) ext = 'webm';
+    else if (contentType.includes('quicktime') || contentType.includes('mov')) ext = 'mov';
   }
   const mime = contentType || (isVideo ? 'video/mp4' : 'image/png');
   form.append('file', new Blob([buffer], { type: mime }), `${sign.publicId}.${ext}`);
@@ -294,36 +295,48 @@ function initStoreAndMedalCatalog(ctx) {
     }
   });
 
+  const handleCatalogRawUpload = async (req, res) => {
+    try {
+      const kind = String(req.query?.kind || 'icon').toLowerCase() === 'video' ? 'video' : 'icon';
+      const scope = String(req.query?.scope || 'store').toLowerCase() === 'medals' ? 'medals' : 'store';
+      const buffer = req.body;
+      if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
+        return res.status(400).json({ error: 'Empty media file upload body' });
+      }
+      const rawHeaderMime = String(req.headers['x-file-mime'] || req.headers['content-type'] || '').split(';')[0].trim();
+      const contentType =
+        rawHeaderMime && rawHeaderMime !== 'application/octet-stream'
+          ? rawHeaderMime
+          : (kind === 'video' ? 'video/mp4' : 'image/png');
+      const uploaded = await uploadBufferToCloudinaryScoped({
+        buffer,
+        kind,
+        scope,
+        contentType,
+      });
+      return res.json({
+        ok: true,
+        url: uploaded.url,
+        downloadUrl: uploaded.downloadUrl,
+        folder: uploaded.folder,
+        storage: 'cloudinary',
+      });
+    } catch (err) {
+      return res.status(500).json({ error: err.message || 'Cloudinary raw upload failed' });
+    }
+  };
+
   app.put(
     '/api/admin/catalog/upload-raw',
     requireAdminAuth,
-    express.raw({ type: ['video/*', 'image/*', 'application/octet-stream'], limit: '65mb' }),
-    async (req, res) => {
-      try {
-        const kind = String(req.query?.kind || 'icon').toLowerCase() === 'video' ? 'video' : 'icon';
-        const scope = String(req.query?.scope || 'store').toLowerCase() === 'medals' ? 'medals' : 'store';
-        const buffer = req.body;
-        if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
-          return res.status(400).json({ error: 'Empty media file upload body' });
-        }
-        const contentType = req.headers['content-type'] || (kind === 'video' ? 'video/mp4' : 'image/png');
-        const uploaded = await uploadBufferToCloudinaryScoped({
-          buffer,
-          kind,
-          scope,
-          contentType,
-        });
-        return res.json({
-          ok: true,
-          url: uploaded.url,
-          downloadUrl: uploaded.downloadUrl,
-          folder: uploaded.folder,
-          storage: 'cloudinary',
-        });
-      } catch (err) {
-        return res.status(500).json({ error: err.message || 'Cloudinary raw upload failed' });
-      }
-    }
+    express.raw({ type: '*/*', limit: '85mb' }),
+    handleCatalogRawUpload
+  );
+  app.post(
+    '/api/admin/catalog/upload-raw',
+    requireAdminAuth,
+    express.raw({ type: '*/*', limit: '85mb' }),
+    handleCatalogRawUpload
   );
 
   app.post('/api/admin/catalog/upload-media', requireAdminAuth, async (req, res) => {
@@ -410,8 +423,14 @@ function initStoreAndMedalCatalog(ctx) {
     const unlockMode = VALID_UNLOCK_MODES.has(rawUnlockMode) ? rawUnlockMode : 'PURCHASE';
     const minLevelRequired = Math.max(0, Math.min(200, Math.floor(Number(req.body.minLevelRequired ?? prev.minLevelRequired ?? 0))));
 
-    const iconUrl = req.body.iconUrl !== undefined ? String(req.body.iconUrl || '').trim() : (prev.iconUrl || '');
+    let iconUrl = req.body.iconUrl !== undefined ? String(req.body.iconUrl || '').trim() : (prev.iconUrl || '');
     const animationUrl = req.body.animationUrl !== undefined ? String(req.body.animationUrl || '').trim() : (prev.animationUrl || '');
+    if (!iconUrl && animationUrl && /res\.cloudinary\.com/i.test(animationUrl) && /\/video\/upload\//i.test(animationUrl)) {
+      const cleanNoQuery = animationUrl.split('?')[0];
+      iconUrl = cleanNoQuery
+        .replace(/\/video\/upload\/(?!so_)/i, '/video/upload/so_auto,w_480,c_limit,q_auto/')
+        .replace(/\.(mp4|webm|mov|mkv|m4v|3gp)$/i, '.png');
+    }
     const hasAnimationPlay = req.body.hasAnimationPlay !== undefined
       ? Boolean(req.body.hasAnimationPlay)
       : (Boolean(animationUrl) || category === 'VEHICLE' || category === 'MIC_WAVE' || Boolean(prev.hasAnimationPlay));
@@ -926,7 +945,10 @@ function initStoreAndMedalCatalog(ctx) {
     let changed = false;
     Object.keys(STORE_CATALOG).forEach((id) => {
       const item = STORE_CATALOG[id];
-      if (LEGACY_DEFAULT_STORE_IDS.has(id) && (!item || !item.updatedAtMs)) {
+      const hasCustomMedia = Boolean(
+        item && (String(item.iconUrl || '').trim() || String(item.animationUrl || '').trim())
+      );
+      if (LEGACY_DEFAULT_STORE_IDS.has(id) && (!item || (!item.updatedAtMs && !hasCustomMedia))) {
         delete STORE_CATALOG[id];
         changed = true;
       }

@@ -194,7 +194,7 @@ const PORT = process.env.PORT || 8080;
 const PUBLIC_BASE_URL = String(
   process.env.PUBLIC_BASE_URL ||
     process.env.RENDER_EXTERNAL_URL ||
-    'http://130.210.107.59:8080'
+    'http://130.210.111.85:8080'
 )
   .trim()
   .replace(/\/+$/, '');
@@ -567,14 +567,54 @@ function getOrCreateStoreInventory(uid) {
   return inv;
 }
 
+function buildStoreItemSnapshot(spec) {
+  if (!spec || !spec.id) return null;
+  return {
+    id: String(spec.id),
+    name: String(spec.name || 'Store Item'),
+    subtitle: String(spec.subtitle || 'Exclusive Store Item'),
+    category: String(spec.category || 'FRAME'),
+    basePrice7Days: Number(spec.basePrice7Days || 10000),
+    rarityStars: Number(spec.rarityStars || 2),
+    hasAnimationPlay: Boolean(spec.hasAnimationPlay || spec.category === 'VEHICLE' || spec.category === 'MIC_WAVE'),
+    iconUrl: String(spec.iconUrl || '').trim(),
+    animationUrl: String(spec.animationUrl || '').trim(),
+    specialIdNumber: String(spec.specialIdNumber || '').trim(),
+    sampleBubbleText: String(spec.sampleBubbleText || 'Welcome to Just Fun Voice Party! 🎤'),
+    micWaveColorHex: spec.micWaveColorHex !== undefined && spec.micWaveColorHex !== null ? spec.micWaveColorHex : null,
+    frameScalePercent: Math.max(90, Math.min(280, Math.round(Number(spec.frameScalePercent || 128)))),
+    entryDisplayMode: String(spec.entryDisplayMode || 'FULLSCREEN').trim().toUpperCase() || 'FULLSCREEN',
+    entryScalePercent: Math.max(40, Math.min(160, Math.round(Number(spec.entryScalePercent || 100)))),
+    entryOffsetYPercent: Math.max(-35, Math.min(35, Math.round(Number(spec.entryOffsetYPercent || 0)))),
+    entryDurationSec: Math.max(2, Math.min(12, Math.round(Number(spec.entryDurationSec || 4)))),
+    entryFeatherEdges: Boolean(spec.entryFeatherEdges),
+    unlockMode: String(spec.unlockMode || 'PURCHASE'),
+    minLevelRequired: Number(spec.minLevelRequired || 0),
+    active: spec.active !== false,
+  };
+}
+
+function resolveOwnedItemSpec(itemId, entry = null) {
+  return STORE_CATALOG[itemId] || (entry && entry.itemSnapshot) || null;
+}
+
 function pruneAndSyncUserStore(uid, nowMs = Date.now()) {
   const inv = getOrCreateStoreInventory(uid);
+  const catalogLoaded = Object.keys(STORE_CATALOG).length > 0;
   for (const [itemId, entry] of inv.items.entries()) {
-    const spec = STORE_CATALOG[itemId];
-    if (!entry || Number(entry.expiresAtMs || 0) <= nowMs || !spec) {
+    const liveSpec = STORE_CATALOG[itemId];
+    const effectiveSpec = liveSpec || entry?.itemSnapshot || null;
+    const isExpired = !entry || Number(entry.expiresAtMs || 0) <= nowMs;
+    // Never wipe unexpired items if STORE_CATALOG is empty or if item has a saved snapshot
+    if (isExpired || (catalogLoaded && !effectiveSpec)) {
       inv.items.delete(itemId);
-    } else if (!entry.category && spec.category) {
-      entry.category = spec.category;
+    } else {
+      if (liveSpec) {
+        entry.itemSnapshot = buildStoreItemSnapshot(liveSpec);
+      }
+      if (!entry.category && effectiveSpec?.category) {
+        entry.category = effectiveSpec.category;
+      }
     }
   }
   for (const cat of Object.keys(inv.equipped)) {
@@ -586,20 +626,25 @@ function pruneAndSyncUserStore(uid, nowMs = Date.now()) {
   const prof = users.get(uid);
   if (prof) {
     const eqFrameId = inv.equipped.FRAME || '';
-    const eqFrameSpec = eqFrameId ? STORE_CATALOG[eqFrameId] : null;
+    const eqFrameSpec = eqFrameId ? resolveOwnedItemSpec(eqFrameId, inv.items.get(eqFrameId)) : null;
     const eqFrameAnim = eqFrameSpec ? String(eqFrameSpec.animationUrl || '').trim() : '';
     const isVideoAnim = /\.(mp4|webm|mov|mkv)(\?|$)/i.test(eqFrameAnim) || eqFrameAnim.includes('/video/upload/') || eqFrameAnim.startsWith('data:video');
     const eqFrameMediaUrl = eqFrameSpec ? ((!isVideoAnim && eqFrameAnim) ? eqFrameAnim : String(eqFrameSpec.iconUrl || '').trim()) : '';
     const eqFrameScale = eqFrameSpec ? Math.max(90, Math.min(280, Math.round(Number(eqFrameSpec.frameScalePercent || 128)))) : 128;
     const eqVehicleId = inv.equipped.VEHICLE || '';
-    const eqVehicleSpec = eqVehicleId ? STORE_CATALOG[eqVehicleId] : null;
+    const eqVehicleSpec = eqVehicleId ? resolveOwnedItemSpec(eqVehicleId, inv.items.get(eqVehicleId)) : null;
     const eqThemeId = inv.equipped.THEME || '';
-    const eqThemeSpec = eqThemeId ? STORE_CATALOG[eqThemeId] : null;
+    const eqThemeSpec = eqThemeId ? resolveOwnedItemSpec(eqThemeId, inv.items.get(eqThemeId)) : null;
     const eqThemeAnim = eqThemeSpec ? String(eqThemeSpec.animationUrl || '').trim() : '';
     const isThemeVideoAnim = /\.(mp4|webm|mov|mkv)(\?|$)/i.test(eqThemeAnim) || eqThemeAnim.includes('/video/upload/') || eqThemeAnim.startsWith('data:video');
     const eqThemeMediaUrl = eqThemeSpec ? ((!isThemeVideoAnim && eqThemeAnim) ? eqThemeAnim : String(eqThemeSpec.iconUrl || '').trim()) : '';
     const eqSidId = inv.equipped.SPECIAL_ID || '';
-    const eqSidSpec = eqSidId ? STORE_CATALOG[eqSidId] : null;
+    const eqSidSpec = eqSidId ? resolveOwnedItemSpec(eqSidId, inv.items.get(eqSidId)) : null;
+    const eqMicWaveId = inv.equipped.MIC_WAVE || '';
+    const eqMicWaveSpec = eqMicWaveId ? resolveOwnedItemSpec(eqMicWaveId, inv.items.get(eqMicWaveId)) : null;
+    const eqMicWaveColorHex = (eqMicWaveSpec && eqMicWaveSpec.micWaveColorHex !== undefined && eqMicWaveSpec.micWaveColorHex !== null)
+      ? Number(eqMicWaveSpec.micWaveColorHex)
+      : null;
     prof.equippedFrameId = eqFrameId;
     prof.equippedFrameUrl = eqFrameMediaUrl;
     prof.equippedFrameScalePercent = eqFrameScale;
@@ -608,7 +653,8 @@ function pruneAndSyncUserStore(uid, nowMs = Date.now()) {
     prof.equippedThemeId = eqThemeId;
     prof.equippedThemeUrl = eqThemeMediaUrl;
     prof.equippedBubbleId = inv.equipped.BUBBLE || '';
-    prof.equippedMicWaveId = inv.equipped.MIC_WAVE || '';
+    prof.equippedMicWaveId = eqMicWaveId;
+    prof.equippedMicWaveColorHex = Number.isFinite(eqMicWaveColorHex) ? eqMicWaveColorHex : null;
     prof.equippedSpecialId = eqSidSpec ? eqSidSpec.specialIdNumber : '';
     users.set(uid, prof);
   }
@@ -621,7 +667,8 @@ function buildStoreStatePayload(uid, integrity = null) {
   const ownedItems = Array.from(inv.items.values())
     .sort((a, b) => Number(b.purchasedAtMs || 0) - Number(a.purchasedAtMs || 0))
     .map((entry) => {
-      const cat = entry.category || STORE_CATALOG[entry.itemId]?.category || '';
+      const spec = resolveOwnedItemSpec(entry.itemId, entry);
+      const cat = entry.category || spec?.category || '';
       return {
         itemId: entry.itemId,
         category: cat,
@@ -631,6 +678,7 @@ function buildStoreStatePayload(uid, integrity = null) {
         isEquipped: Boolean(cat && inv.equipped[cat] === entry.itemId),
         giftedById: entry.giftedById || '',
         giftedByName: entry.giftedByName || '',
+        itemSnapshot: buildStoreItemSnapshot(spec),
       };
     });
   const effIntegrity = integrity || users.get(uid)?.lastIntegrity || null;
@@ -1256,12 +1304,17 @@ function buildUserSummary(u, viewerId = '') {
     isBlockedByMe: viewerBlockedMap ? viewerBlockedMap.has(uid) : false,
     inRoomId: findUserActiveRoomId(uid),
     equippedFrameId: u.equippedFrameId || '',
+    equippedFrameUrl: u.equippedFrameUrl || '',
+    equippedFrameScalePercent: Number(u.equippedFrameScalePercent || 128),
     equippedVehicleId: u.equippedVehicleId || '',
     equippedVehicleName: u.equippedVehicleName || '',
     ownedFrameIds,
     ownedVehicleIds,
     equippedBubbleId: u.equippedBubbleId || '',
     equippedMicWaveId: u.equippedMicWaveId || '',
+    equippedMicWaveColorHex: (u.equippedMicWaveColorHex !== undefined && u.equippedMicWaveColorHex !== null)
+      ? Number(u.equippedMicWaveColorHex)
+      : null,
     equippedSpecialId: u.equippedSpecialId || '',
     bgUrl: toLightweightMediaUrl(u.bgUrl || '', 'bg', uid),
     unlockedMedalIds: (Array.isArray(u.unlockedMedalIds) ? u.unlockedMedalIds : []).filter((mid) => {
@@ -2378,6 +2431,8 @@ function getNextDailyResetMs() {
   return (Math.floor((Date.now() + IST_OFFSET_MS) / dayMs) + 1) * dayMs - IST_OFFSET_MS;
 }
 
+const ROCKET_LAUNCH_REPLAY_WINDOW_MS = 20_000;
+
 function createInitialRocketState() {
   return {
     level: 1,
@@ -2386,7 +2441,21 @@ function createInitialRocketState() {
     resetAtMs: getNextDailyResetMs(),
     contributors: new Map(),
     history: [],
+    activeLaunches: [],
   };
+}
+
+function replayActiveRocketLaunches(ws, room) {
+  if (!ws || !room || !room.rocketState) return;
+  const rs = room.rocketState;
+  if (!Array.isArray(rs.activeLaunches) || rs.activeLaunches.length === 0) return;
+  const now = Date.now();
+  rs.activeLaunches = rs.activeLaunches.filter((entry) => entry && now < Number(entry.expiresAtMs || 0));
+  for (const entry of rs.activeLaunches) {
+    if (entry.payload) {
+      safeSend(ws, entry.payload);
+    }
+  }
 }
 
 function ensureRocketDailyFresh(room) {
@@ -2394,6 +2463,9 @@ function ensureRocketDailyFresh(room) {
   if (!room.rocketState) {
     room.rocketState = createInitialRocketState();
     return;
+  }
+  if (!Array.isArray(room.rocketState.activeLaunches)) {
+    room.rocketState.activeLaunches = [];
   }
   if (Date.now() >= Number(room.rocketState.resetAtMs || 0)) {
     room.rocketState = createInitialRocketState();
@@ -2460,6 +2532,7 @@ function grantStoreItemReward(uid, itemId, days, giftedByName = 'Rocket Reward')
     purchasedAtMs: existing ? existing.purchasedAtMs : nowMs,
     giftedById: 'rocket_system',
     giftedByName,
+    itemSnapshot: buildStoreItemSnapshot(spec),
   });
   pruneAndSyncUserStore(uid, nowMs);
   firestoreStore.markUserDirty(uid);
@@ -2576,6 +2649,8 @@ function getOrCreateRoom(roomId, init = {}) {
       bannedUsers: [],
       messages: [],
       activeClients: new Map(), // Map<userId, WebSocket>
+      mutedListeners: new Set(), // Set<userId> with speaker turned off (0 KB voice fan-out)
+      activeSpeakers: new Map(), // Map<userId, { volume, lastAtMs }> for Top-3 speaker gate
       updatedAt: Date.now(),
     };
     rooms.set(roomId, room);
@@ -2688,9 +2763,11 @@ function buildRoomActiveUsers(room, limit = SCALE_CONFIG.MAX_ACTIVE_USERS_IN_SNA
 
 function resolveUserEquippedFrameMedia(uid) {
   if (!uid) return { url: '', scale: 128 };
-  const inv = userStoreInventories.get(String(uid));
-  const frameId = inv?.equipped?.FRAME || users.get(String(uid))?.equippedFrameId || '';
-  const spec = frameId ? STORE_CATALOG[frameId] : null;
+  const uidStr = String(uid);
+  const inv = userStoreInventories.get(uidStr);
+  const frameId = inv ? (inv.equipped?.FRAME || '') : (users.get(uidStr)?.equippedFrameId || '');
+  const ownedEntry = frameId ? inv?.items?.get(frameId) : null;
+  const spec = frameId ? resolveOwnedItemSpec(frameId, ownedEntry) : null;
   if (!spec) return { url: '', scale: 128 };
   const anim = String(spec.animationUrl || '').trim();
   const isVideo = /\.(mp4|webm|mov|mkv)(\?|$)/i.test(anim) || anim.includes('/video/upload/') || anim.startsWith('data:video');
@@ -2699,13 +2776,34 @@ function resolveUserEquippedFrameMedia(uid) {
   return { url, scale };
 }
 
+function resolveUserEquippedMicWaveColor(uid) {
+  if (!uid) return null;
+  const uidStr = String(uid);
+  const inv = userStoreInventories.get(uidStr);
+  const prof = users.get(uidStr);
+  const micId = inv ? (inv.equipped?.MIC_WAVE || '') : (prof?.equippedMicWaveId || '');
+  if (!micId) return null;
+  const ownedEntry = inv?.items?.get(micId) || null;
+  const spec = resolveOwnedItemSpec(micId, ownedEntry);
+  if (spec && spec.micWaveColorHex !== undefined && spec.micWaveColorHex !== null) {
+    const num = Number(spec.micWaveColorHex);
+    return Number.isFinite(num) ? num : null;
+  }
+  if (prof && prof.equippedMicWaveColorHex !== undefined && prof.equippedMicWaveColorHex !== null) {
+    const num = Number(prof.equippedMicWaveColorHex);
+    return Number.isFinite(num) ? num : null;
+  }
+  return null;
+}
+
 function resolveUserEquippedThemeMedia(uid) {
   if (!uid) return { itemId: '', url: '', name: '' };
   const uidStr = String(uid);
   const inv = userStoreInventories.get(uidStr);
   const prof = users.get(uidStr);
   const themeId = inv ? (inv.equipped?.THEME || '') : (prof?.equippedThemeId || '');
-  const spec = themeId ? STORE_CATALOG[themeId] : null;
+  const ownedEntry = themeId ? inv?.items?.get(themeId) : null;
+  const spec = themeId ? resolveOwnedItemSpec(themeId, ownedEntry) : null;
   if (!spec) return { itemId: '', url: '', name: '' };
   const anim = String(spec.animationUrl || '').trim();
   const isVideo = /\.(mp4|webm|mov|mkv)(\?|$)/i.test(anim) || anim.includes('/video/upload/') || anim.startsWith('data:video');
@@ -2715,6 +2813,107 @@ function resolveUserEquippedThemeMedia(uid) {
     url,
     name: String(spec.name || 'Store Theme'),
   };
+}
+
+function buildUserCosmeticsPayload(uid) {
+  const uidStr = String(uid || '').trim();
+  const nowMs = Date.now();
+  const inv = userStoreInventories.get(uidStr);
+  const prof = users.get(uidStr) || {};
+  const frameMedia = resolveUserEquippedFrameMedia(uidStr);
+  const themeMedia = resolveUserEquippedThemeMedia(uidStr);
+  const micWaveColorHex = resolveUserEquippedMicWaveColor(uidStr);
+  const activeOwnedEntries = inv
+    ? Array.from(inv.items.values()).filter((entry) => Number(entry.expiresAtMs || 0) > nowMs)
+    : [];
+  const ownedFrameIds = Array.from(
+    new Set(
+      activeOwnedEntries
+        .filter((entry) => (entry.category || resolveOwnedItemSpec(entry.itemId, entry)?.category) === 'FRAME')
+        .map((entry) => entry.itemId)
+    )
+  );
+  const ownedVehicleIds = Array.from(
+    new Set(
+      activeOwnedEntries
+        .filter((entry) => (entry.category || resolveOwnedItemSpec(entry.itemId, entry)?.category) === 'VEHICLE')
+        .map((entry) => entry.itemId)
+    )
+  );
+  return {
+    type: 'USER_COSMETICS_UPDATED',
+    userId: uidStr,
+    updatedAtMs: nowMs,
+    equippedFrameId: prof.equippedFrameId || (inv ? (inv.equipped?.FRAME || '') : ''),
+    equippedFrameUrl: frameMedia.url || '',
+    equippedFrameScalePercent: frameMedia.scale || 128,
+    equippedVehicleId: prof.equippedVehicleId || (inv ? (inv.equipped?.VEHICLE || '') : ''),
+    equippedVehicleName: prof.equippedVehicleName || '',
+    equippedThemeId: themeMedia.itemId || '',
+    equippedThemeUrl: themeMedia.url || '',
+    equippedThemeName: themeMedia.name || '',
+    equippedBubbleId: prof.equippedBubbleId || (inv ? (inv.equipped?.BUBBLE || '') : ''),
+    equippedMicWaveId: prof.equippedMicWaveId || (inv ? (inv.equipped?.MIC_WAVE || '') : ''),
+    equippedMicWaveColorHex: micWaveColorHex,
+    equippedSpecialId: prof.equippedSpecialId || '',
+    ownedFrameIds,
+    ownedVehicleIds,
+  };
+}
+
+function syncAndBroadcastUserCosmeticsLive(uid) {
+  const uidStr = String(uid || '').trim();
+  if (!uidStr) return;
+
+  const latestFrame = resolveUserEquippedFrameMedia(uidStr);
+  const latestMicWave = resolveUserEquippedMicWaveColor(uidStr);
+  const themeUpdatedRoomIds = new Set(syncEquippedThemeToHostRooms(uidStr, false));
+  const roomsToBroadcast = new Set();
+  let isHostOfAnyRoom = false;
+
+  for (const room of rooms.values()) {
+    const isHostRoom = String(room.hostId || '') === uidStr || String(room.id || '') === uidStr;
+    if (isHostRoom) isHostOfAnyRoom = true;
+    const isActiveInRoom = Boolean(room.activeClients && room.activeClients.has(uidStr));
+    let isSeatedInRoom = false;
+    if (Array.isArray(room.seats)) {
+      for (let i = 0; i < room.seats.length; i += 1) {
+        const s = room.seats[i];
+        if (s && String(s.occupiedUserId || '') === uidStr) {
+          isSeatedInRoom = true;
+          room.seats[i] = {
+            ...s,
+            occupiedFrameUrl: latestFrame.url || null,
+            occupiedFrameScalePercent: latestFrame.url ? latestFrame.scale : 128,
+            occupiedMicWaveColorHex: latestMicWave,
+          };
+        }
+      }
+    }
+    if ((isHostRoom || isActiveInRoom || isSeatedInRoom || themeUpdatedRoomIds.has(room.id)) && room.activeClients && room.activeClients.size > 0) {
+      roomsToBroadcast.add(room);
+    }
+  }
+
+  // 1) Instant (0ms, high-priority) broadcast to ALL connected phones across the server
+  const cosmeticsPayloadRaw = JSON.stringify(buildUserCosmeticsPayload(uidStr));
+  if (typeof wss !== 'undefined' && wss?.clients) {
+    for (const clientWs of wss.clients) {
+      if (clientWs && clientWs.readyState === WebSocket.OPEN) {
+        sendWithBackpressure(clientWs, cosmeticsPayloadRaw, 'high');
+      }
+    }
+  }
+
+  // 2) Instant (0ms, high-priority) ROOM_STATE broadcast to every affected active room
+  for (const room of roomsToBroadcast) {
+    broadcastToRoom(room, buildRoomSnapshot(room), null, 'high');
+  }
+
+  // 3) Refresh Home live rooms list if user hosts a live room
+  if (isHostOfAnyRoom) {
+    broadcastLiveRoomsToHome();
+  }
 }
 
 function syncEquippedThemeToHostRooms(uid, broadcastNow = true) {
@@ -2740,7 +2939,7 @@ function syncEquippedThemeToHostRooms(uid, broadcastNow = true) {
     firestoreStore.markRoomDirty(room.id);
     updatedRoomIds.push(room.id);
     if (broadcastNow && room.activeClients && room.activeClients.size > 0) {
-      broadcastToRoom(room, buildRoomSnapshot(room));
+      broadcastToRoom(room, buildRoomSnapshot(room), null, 'high');
     }
   }
   return updatedRoomIds;
@@ -2750,7 +2949,8 @@ function resolveUserEquippedVehicleEntry(uid) {
   if (!uid) return null;
   const inv = userStoreInventories.get(String(uid));
   const vehicleId = inv?.equipped?.VEHICLE || '';
-  const spec = vehicleId ? STORE_CATALOG[vehicleId] : null;
+  const ownedEntry = vehicleId ? inv?.items?.get(vehicleId) : null;
+  const spec = vehicleId ? resolveOwnedItemSpec(vehicleId, ownedEntry) : null;
   if (!spec) return null;
   const videoUrl = String(spec.animationUrl || '').trim();
   let iconUrl = String(spec.iconUrl || '').trim();
@@ -2779,6 +2979,7 @@ function resolveUserEquippedVehicleEntry(uid) {
 function buildRoomSnapshot(room) {
   const hostUid = room.hostId || room.id;
   const hostFrame = resolveUserEquippedFrameMedia(hostUid);
+  const hostMicWaveColorHex = resolveUserEquippedMicWaveColor(hostUid);
   const hostHasInv = userStoreInventories.has(String(hostUid));
   const hostStoreTheme = resolveUserEquippedThemeMedia(hostUid);
   const effectiveRoomThemeItemId = hostHasInv
@@ -2794,6 +2995,7 @@ function buildRoomSnapshot(room) {
     ? room.seats.map((seat) => {
         if (!seat || !seat.occupiedUserId) return seat;
         const eq = resolveUserEquippedFrameMedia(seat.occupiedUserId);
+        const eqMicWave = resolveUserEquippedMicWaveColor(seat.occupiedUserId);
         const lightSeatAvatar = toLightweightMediaUrl(
           seat.occupiedAvatarUri || '',
           'avatar',
@@ -2802,12 +3004,9 @@ function buildRoomSnapshot(room) {
         return {
           ...seat,
           occupiedAvatarUri: lightSeatAvatar || seat.occupiedAvatarUri,
-          ...(eq.url
-            ? {
-                occupiedFrameUrl: eq.url,
-                occupiedFrameScalePercent: eq.scale,
-              }
-            : {}),
+          occupiedFrameUrl: eq.url || null,
+          occupiedFrameScalePercent: eq.url ? eq.scale : 128,
+          occupiedMicWaveColorHex: eqMicWave,
         };
       })
     : [];
@@ -2837,6 +3036,7 @@ function buildRoomSnapshot(room) {
       hostAvatarUri: resolvedRoomCoverUri,
       hostFrameUrl: hostFrame.url,
       hostFrameScalePercent: hostFrame.scale,
+      hostMicWaveColorHex,
       isHostOnOtherSeat: room.isHostOnOtherSeat,
       isHostMuted: room.isHostMuted,
       themeDrawableResId: room.themeDrawableResId,
@@ -2865,6 +3065,42 @@ function safeSend(ws, payloadObj, priority = 'normal') {
   if (ws && ws.readyState === WebSocket.OPEN) {
     sendWithBackpressure(ws, JSON.stringify(payloadObj), priority);
   }
+}
+
+const MAX_CONCURRENT_VOICE_SPEAKERS = 3;
+const ACTIVE_SPEAKER_WINDOW_MS = 650;
+
+function shouldForwardVoiceSpeaker(room, senderId, volume, nowMs) {
+  if (!room || !senderId) return true;
+  const numVol = Number(volume);
+  // Drop near-silent background frames (< 2) to save egress on idle open mics
+  if (Number.isFinite(numVol) && numVol >= 0 && numVol < 2) {
+    return false;
+  }
+  if (!room.activeSpeakers) room.activeSpeakers = new Map();
+  for (const [uid, info] of room.activeSpeakers.entries()) {
+    if (nowMs - info.lastAtMs > ACTIVE_SPEAKER_WINDOW_MS) {
+      room.activeSpeakers.delete(uid);
+    }
+  }
+  const effectiveVol = Number.isFinite(numVol) && numVol > 0 ? numVol : 10;
+  room.activeSpeakers.set(senderId, { volume: effectiveVol, lastAtMs: nowMs });
+  if (room.activeSpeakers.size <= MAX_CONCURRENT_VOICE_SPEAKERS) {
+    return true;
+  }
+  // Always prioritize the room Host when actively speaking; otherwise Top 3 loudest speakers pass
+  if (senderId === room.hostId) {
+    return true;
+  }
+  const sorted = Array.from(room.activeSpeakers.entries()).sort((a, b) => {
+    if (a[0] === room.hostId) return -1;
+    if (b[0] === room.hostId) return 1;
+    return b[1].volume - a[1].volume;
+  });
+  for (let i = 0; i < MAX_CONCURRENT_VOICE_SPEAKERS && i < sorted.length; i += 1) {
+    if (sorted[i][0] === senderId) return true;
+  }
+  return false;
 }
 
 function broadcastToRoom(room, payloadObj, excludeUserId = null, priority = 'normal') {
@@ -2938,6 +3174,8 @@ function removeUserFromRoom(ws, roomId, userId) {
   }
 
   room.activeClients.delete(userId);
+  if (room.mutedListeners) room.mutedListeners.delete(userId);
+  if (room.activeSpeakers) room.activeSpeakers.delete(userId);
   if (userId === room.hostId) {
     room.isHostOnOtherSeat = false;
     room.isHostMuted = false;
@@ -5541,6 +5779,9 @@ app.post('/api/admin/store/grant', requireAdminAuth, (req, res) => {
   const days = Math.max(1, Math.floor(Number(req.body.days || 7)));
   const spec = STORE_CATALOG[itemId];
   if (!userId || !spec) return res.status(400).json({ error: 'Valid userId and itemId required' });
+  if (!users.has(userId)) {
+    users.set(userId, { userId, user8DigitId: userId, nickname: `User ${userId}` });
+  }
   const nowMs = Date.now();
   const inv = pruneAndSyncUserStore(userId, nowMs);
   const existing = inv.items.get(itemId);
@@ -5552,9 +5793,11 @@ app.post('/api/admin/store/grant', requireAdminAuth, (req, res) => {
     totalDaysPurchased: (existing ? Number(existing.totalDaysPurchased || 0) : 0) + days,
     giftedByName: 'Official Admin',
     purchasedAtMs: nowMs,
+    itemSnapshot: buildStoreItemSnapshot(spec),
   });
   inv.equipped[spec.category] = itemId;
   pruneAndSyncUserStore(userId, nowMs);
+  sendToUser(userId, buildDynamicCatalogPayload());
   sendToUser(userId, buildStoreStatePayload(userId));
   pushSystemNotificationToUser(
     userId,
@@ -5562,6 +5805,8 @@ app.post('/api/admin/store/grant', requireAdminAuth, (req, res) => {
     `Official Admin granted you "${spec.name}" (${days} Days) and equipped it automatically!`
   );
   firestoreStore.markUserDirty(userId);
+  firestoreStore.flushDirtyState().catch(() => {});
+  syncAndBroadcastUserCosmeticsLive(userId);
   res.json({ ok: true, userId, itemId, days });
 });
 
@@ -5934,6 +6179,9 @@ wss.on('connection', (ws, req) => {
         scaleMetrics.rateLimitedMessages += 1;
         return;
       }
+      const kindByte = buf[4];
+      const volByte = buf[5];
+      const isMusicFrame = kindByte === 0x02;
       let p = 10;
       const roomLen = buf[p++];
       if (roomLen <= 0 || p + roomLen >= buf.length) return;
@@ -5962,6 +6210,9 @@ wss.on('connection', (ws, req) => {
       if (!room) return;
       const voiceUid = String(binSenderId || meta.userId || '');
       if (voiceUid && isUserRestricted(voiceUid)) return;
+      if (!isMusicFrame && !shouldForwardVoiceSpeaker(room, voiceUid, volByte, nowBinMs)) {
+        return;
+      }
       if (voiceUid) userLastMicSpokeAt.set(voiceUid, nowBinMs);
       let outBuf;
       if (targetCount === 0xff) {
@@ -5973,9 +6224,11 @@ wss.on('connection', (ws, req) => {
         outBuf[headerPrefixEnd] = 0xff;
         buf.copy(outBuf, headerPrefixEnd + 1, p, buf.length);
       }
+      const mutedSet = room.mutedListeners;
       if (Array.isArray(targets)) {
         for (const targetId of targets) {
           if (targetId === binSenderId) continue;
+          if (mutedSet && mutedSet.has(targetId)) continue;
           const targetWs = room.activeClients.get(targetId);
           sendWithBackpressure(targetWs, outBuf, 'voice');
         }
@@ -5983,6 +6236,7 @@ wss.on('connection', (ws, req) => {
         const excludeUid = binSenderId || meta.userId;
         for (const [uid, clientWs] of room.activeClients.entries()) {
           if (excludeUid && uid === excludeUid) continue;
+          if (mutedSet && mutedSet.has(uid)) continue;
           sendWithBackpressure(clientWs, outBuf, 'voice');
         }
       }
@@ -6201,6 +6455,7 @@ wss.on('connection', (ws, req) => {
             restrictionReason: activeRestr.reason,
           },
         });
+        safeSend(ws, buildStoreStatePayload(uid, msg.deviceIntegrity || null));
         safeSend(ws, {
           type: 'RESTRICTION_STATUS',
           userId: uid,
@@ -7160,7 +7415,7 @@ wss.on('connection', (ws, req) => {
                   }
                 }
 
-                broadcastToRoom(room, {
+                const rocketLaunchPayload = {
                   type: 'ROCKET_LAUNCHED',
                   roomId: room.id,
                   launchId,
@@ -7173,7 +7428,17 @@ wss.on('connection', (ws, req) => {
                   expByUser,
                   winners,
                   launchedAtMs,
+                };
+                if (!Array.isArray(rs.activeLaunches)) rs.activeLaunches = [];
+                rs.activeLaunches = rs.activeLaunches
+                  .filter((entry) => entry && launchedAtMs < Number(entry.expiresAtMs || 0))
+                  .slice(-4);
+                rs.activeLaunches.push({
+                  launchId,
+                  expiresAtMs: launchedAtMs + ROCKET_LAUNCH_REPLAY_WINDOW_MS,
+                  payload: rocketLaunchPayload,
                 });
+                broadcastToRoom(room, rocketLaunchPayload);
                 globalRocketBroadcast?.onRocketLaunched({
                   room,
                   level: lvl,
@@ -7260,6 +7525,7 @@ wss.on('connection', (ws, req) => {
             type: 'ROCKET_STATE_UPDATE',
             rocketState: buildRocketStatePayload(room),
           });
+          replayActiveRocketLaunches(ws, room);
         }
         break;
       }
@@ -7384,6 +7650,7 @@ wss.on('connection', (ws, req) => {
 
         const wasAlreadyInRoom = room.activeClients.has(userId);
         room.activeClients.set(userId, ws);
+        if (room.mutedListeners) room.mutedListeners.delete(userId);
         room.updatedAt = Date.now();
         const prevStay = userRoomStayTracking.get(String(userId));
         if (!prevStay || prevStay.roomId !== String(roomId)) {
@@ -7403,6 +7670,7 @@ wss.on('connection', (ws, req) => {
           broadcastToRoom(room, buildRoomSnapshot(room));
         }
         safeSend(ws, buildContributionsPayload(room));
+        replayActiveRocketLaunches(ws, room);
         globalRocketBroadcast?.pushActiveBroadcasts(ws);
         broadcastLiveRoomsToHome();
         if (catalogManager) catalogManager.onRoomJoined(userId, roomId);
@@ -7687,18 +7955,47 @@ wss.on('connection', (ws, req) => {
         if (voiceUid && isUserRestricted(voiceUid)) {
           break;
         }
-        if (voiceUid) {
-          userLastMicSpokeAt.set(voiceUid, Date.now());
+        const kind = String(msg.kind || 'voice').toLowerCase();
+        const isMusicControl = kind === 'music_control';
+        const isMusicOrControl = kind === 'music' || isMusicControl;
+        const nowMs = Date.now();
+        if (!isMusicOrControl && !shouldForwardVoiceSpeaker(room, voiceUid, msg.volume, nowMs)) {
+          break;
         }
+        if (voiceUid) {
+          userLastMicSpokeAt.set(voiceUid, nowMs);
+        }
+        const mutedSet = !isMusicControl ? room.mutedListeners : null;
+        const raw = JSON.stringify(msg);
         if (Array.isArray(targetPeerIds)) {
-          const raw = JSON.stringify(msg);
           for (const targetId of targetPeerIds) {
             if (targetId === senderId) continue;
+            if (mutedSet && mutedSet.has(targetId)) continue;
             const targetWs = room.activeClients.get(targetId);
             sendWithBackpressure(targetWs, raw, 'voice');
           }
         } else {
-          broadcastToRoom(room, msg, senderId || meta.userId, 'voice');
+          const excludeUid = senderId || meta.userId;
+          for (const [uid, clientWs] of room.activeClients.entries()) {
+            if (excludeUid && uid === excludeUid) continue;
+            if (mutedSet && mutedSet.has(uid)) continue;
+            sendWithBackpressure(clientWs, raw, 'voice');
+          }
+        }
+        break;
+      }
+
+      case 'AUDIO_SUBSCRIPTION': {
+        const targetRoomId = String(msg.roomId || meta.roomId || '');
+        const targetUid = String(meta.userId || msg.userId || '');
+        const receiveAudio = msg.receiveAudio !== false;
+        const room = targetRoomId ? rooms.get(targetRoomId) : null;
+        if (!room || !targetUid) break;
+        if (!room.mutedListeners) room.mutedListeners = new Set();
+        if (receiveAudio) {
+          room.mutedListeners.delete(targetUid);
+        } else {
+          room.mutedListeners.add(targetUid);
         }
         break;
       }
@@ -8078,6 +8375,7 @@ wss.on('connection', (ws, req) => {
         if (msg.deviceIntegrity) {
           recordUserDeviceIntegrity(uid, msg.deviceIntegrity);
         }
+        safeSend(ws, buildDynamicCatalogPayload());
         safeSend(ws, buildStoreStatePayload(uid, msg.deviceIntegrity || null));
         break;
       }
@@ -8169,6 +8467,7 @@ wss.on('connection', (ws, req) => {
           purchasedAtMs: existing ? existing.purchasedAtMs : nowMs,
           giftedById: existing?.giftedById || '',
           giftedByName: existing?.giftedByName || '',
+          itemSnapshot: buildStoreItemSnapshot(itemSpec),
         });
 
         if (equipImmediately) {
@@ -8189,20 +8488,13 @@ wss.on('connection', (ws, req) => {
         const expGained = Math.max(1, Math.floor(price / 5));
         grantUserExp(uid, expGained, 'STORE_BUY');
         firestoreStore.markUserDirty(uid);
+        firestoreStore.flushDirtyState().catch(() => {});
 
-        let syncedThemeRoomIds = [];
-        if (itemSpec.category === 'THEME' && equipImmediately) {
-          syncedThemeRoomIds = syncEquippedThemeToHostRooms(uid, true);
-        }
+        syncAndBroadcastUserCosmeticsLive(uid);
 
-        const activeRoomId = findUserActiveRoomId(uid);
-        if (activeRoomId && rooms.has(activeRoomId) && !syncedThemeRoomIds.includes(activeRoomId)) {
-          broadcastToRoom(rooms.get(activeRoomId), buildRoomSnapshot(rooms.get(activeRoomId)));
-        }
-
-        safeSend(ws, buildWalletStatePayload(uid, integrity));
-        safeSend(ws, { type: 'WALLET_BALANCE_SYNC', serverBalance: newBal });
-        safeSend(ws, buildStoreStatePayload(uid, integrity));
+        safeSend(ws, buildWalletStatePayload(uid, integrity), 'high');
+        safeSend(ws, { type: 'WALLET_BALANCE_SYNC', serverBalance: newBal }, 'high');
+        sendToUser(uid, buildStoreStatePayload(uid, integrity));
         safeSend(ws, {
           type: 'STORE_ACTION_RESULT',
           action: 'BUY',
@@ -8311,6 +8603,7 @@ wss.on('connection', (ws, req) => {
           purchasedAtMs: existingTarget ? existingTarget.purchasedAtMs : nowMs,
           giftedById: uid,
           giftedByName: senderName,
+          itemSnapshot: buildStoreItemSnapshot(itemSpec),
         });
         pruneAndSyncUserStore(targetUserId, nowMs);
 
@@ -8330,6 +8623,7 @@ wss.on('connection', (ws, req) => {
         grantUserExp(uid, expGained, 'STORE_GIFT');
         firestoreStore.markUserDirty(uid);
         firestoreStore.markUserDirty(targetUserId);
+        firestoreStore.flushDirtyState().catch(() => {});
 
         // Push real-time Store & My Items update to the recipient if online
         pushStoreSyncToUser(targetUserId);
@@ -8381,14 +8675,14 @@ wss.on('connection', (ws, req) => {
 
         const itemId = String(msg.itemId || '');
         const equip = Boolean(msg.equip);
-        const itemSpec = STORE_CATALOG[itemId];
+        const nowMs = Date.now();
+        const inv = pruneAndSyncUserStore(uid, nowMs);
+        const ownedEntry = inv.items.get(itemId);
+        const itemSpec = resolveOwnedItemSpec(itemId, ownedEntry);
         if (!itemSpec) {
           safeSend(ws, { type: 'STORE_ACTION_RESULT', action: 'EQUIP', success: false, error: 'Unknown store item.' });
           break;
         }
-
-        const nowMs = Date.now();
-        const inv = pruneAndSyncUserStore(uid, nowMs);
         if (equip) {
           const owned = inv.items.get(itemId);
           if (!owned || Number(owned.expiresAtMs || 0) <= nowMs) {
@@ -8402,6 +8696,9 @@ wss.on('connection', (ws, req) => {
             safeSend(ws, buildStoreStatePayload(uid, integrity));
             break;
           }
+          if (!owned.itemSnapshot) {
+            owned.itemSnapshot = buildStoreItemSnapshot(itemSpec);
+          }
           inv.equipped[itemSpec.category] = itemId;
         } else {
           if (inv.equipped[itemSpec.category] === itemId) {
@@ -8410,29 +8707,13 @@ wss.on('connection', (ws, req) => {
         }
         pruneAndSyncUserStore(uid, nowMs);
         firestoreStore.markUserDirty(uid);
+        firestoreStore.flushDirtyState().catch(() => {});
 
-        let syncedThemeRoomIds = [];
-        if (itemSpec.category === 'THEME') {
-          syncedThemeRoomIds = syncEquippedThemeToHostRooms(uid, true);
-        }
+        syncAndBroadcastUserCosmeticsLive(uid);
 
-        const activeRoomId = findUserActiveRoomId(uid);
-        if (activeRoomId && rooms.has(activeRoomId)) {
-          const activeRoom = rooms.get(activeRoomId);
-          if (itemSpec.category === 'FRAME' && Array.isArray(activeRoom.seats)) {
-            const latestFrame = resolveUserEquippedFrameMedia(uid);
-            activeRoom.seats = activeRoom.seats.map((s) =>
-              s && s.occupiedUserId === uid
-                ? { ...s, occupiedFrameUrl: latestFrame.url || null, occupiedFrameScalePercent: latestFrame.scale }
-                : s
-            );
-          }
-          if (!syncedThemeRoomIds.includes(activeRoomId)) {
-            broadcastToRoom(activeRoom, buildRoomSnapshot(activeRoom));
-          }
-        }
-
-        safeSend(ws, buildStoreStatePayload(uid, integrity));
+        const storePayload = buildStoreStatePayload(uid, integrity);
+        safeSend(ws, storePayload, 'high');
+        sendToUser(uid, storePayload);
         safeSend(ws, {
           type: 'STORE_ACTION_RESULT',
           action: 'EQUIP',
@@ -8443,7 +8724,7 @@ wss.on('connection', (ws, req) => {
           message: inv.equipped[itemSpec.category] === itemId
             ? `${itemSpec.name} equipped!`
             : `${itemSpec.name} unequipped`,
-        });
+        }, 'high');
         break;
       }
 
