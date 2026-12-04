@@ -2922,8 +2922,8 @@ function createInitialCarromCoins() {
   const coins = [];
   // 1 Red Queen at center (0.5, 0.5)
   coins.push({ id: 0, type: 'QUEEN', x: 0.5, y: 0.5, pocketed: false });
-  // Inner ring of 6 coins alternating BLACK and WHITE
-  const r1 = 0.056;
+  // Inner ring of 6 coins alternating BLACK and WHITE (tightly packed for real puck size)
+  const r1 = 0.064;
   let cid = 1;
   for (let i = 0; i < 6; i++) {
     const ang = (i * 60 - 90) * (Math.PI / 180);
@@ -2937,7 +2937,7 @@ function createInitialCarromCoins() {
     });
   }
   // Outer ring of 12 coins (6 BLACK, 6 WHITE)
-  const r2 = 0.112;
+  const r2 = 0.128;
   const outerTypes = [
     'WHITE', 'BLACK', 'WHITE', 'WHITE',
     'BLACK', 'WHITE', 'BLACK', 'WHITE',
@@ -9029,8 +9029,8 @@ wss.on('connection', (ws, req) => {
           cs.strikerX = Math.max(0.22, Math.min(0.78, Number(msg.strikerX ?? cs.strikerX ?? 0.5)));
           cs.lastShotId = Number(cs.lastShotId || 0) + 1;
           cs.lastShotStrikerX = cs.strikerX;
-          cs.lastShotVx = Math.max(-2.5, Math.min(2.5, Number(msg.vx || 0)));
-          cs.lastShotVy = Math.max(-2.5, Math.min(2.5, Number(msg.vy || 0)));
+          cs.lastShotVx = Math.max(-4.5, Math.min(4.5, Number(msg.vx || 0)));
+          cs.lastShotVy = Math.max(-4.5, Math.min(4.5, Number(msg.vy || 0)));
           cs.lastShotByUserId = actorId;
           cs.lastShotAtMs = nowMs;
           cs.isAiming = false;
@@ -9052,6 +9052,14 @@ wss.on('connection', (ws, req) => {
           }
           const blackPocketed = cs.coins.filter((c) => c.type === 'BLACK' && c.pocketed).length;
           const whitePocketed = cs.coins.filter((c) => c.type === 'WHITE' && c.pocketed).length;
+          const queenCoin = cs.coins.find((c) => c.type === 'QUEEN');
+          if (queenCoin && queenCoin.pocketed && cs.queenPocketedByTeam < 0) {
+            cs.queenPocketedByTeam = cs.currentTurnSlot % 2;
+            cs.queenCovered = true;
+          } else if (queenCoin && !queenCoin.pocketed) {
+            cs.queenPocketedByTeam = -1;
+            cs.queenCovered = false;
+          }
           cs.scoreTeam0 = blackPocketed;
           cs.scoreTeam1 = whitePocketed;
           const keepTurn = Boolean(msg.keepTurn);
