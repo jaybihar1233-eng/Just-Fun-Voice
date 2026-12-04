@@ -2922,8 +2922,8 @@ function createInitialCarromCoins() {
   const coins = [];
   // 1 Red Queen at center (0.5, 0.5)
   coins.push({ id: 0, type: 'QUEEN', x: 0.5, y: 0.5, pocketed: false });
-  // Inner ring of 6 coins alternating BLACK and WHITE (spaced for 6.6% puck size)
-  const r1 = 0.060;
+  // Inner ring of 6 coins alternating BLACK and WHITE (spaced for 5.6% puck size matching video)
+  const r1 = 0.052;
   let cid = 1;
   for (let i = 0; i < 6; i++) {
     const ang = (i * 60 - 90) * (Math.PI / 180);
@@ -2937,7 +2937,7 @@ function createInitialCarromCoins() {
     });
   }
   // Outer ring of 12 coins (6 BLACK, 6 WHITE)
-  const r2 = 0.120;
+  const r2 = 0.104;
   const outerTypes = [
     'WHITE', 'BLACK', 'WHITE', 'WHITE',
     'BLACK', 'WHITE', 'BLACK', 'WHITE',
@@ -9064,26 +9064,20 @@ wss.on('connection', (ws, req) => {
           const blackPocketed = cs.coins.filter((c) => c.type === 'BLACK' && c.pocketed).length;
           const whitePocketed = cs.coins.filter((c) => c.type === 'WHITE' && c.pocketed).length;
           const queenCoin = cs.coins.find((c) => c.type === 'QUEEN');
-          if (queenCoin && !queenCoin.pocketed) {
+          if (queenCoin && queenCoin.pocketed && cs.queenPocketedByTeam < 0) {
+            cs.queenPocketedByTeam = cs.currentTurnSlot % 2;
+            cs.queenCovered = true;
+          } else if (queenCoin && !queenCoin.pocketed) {
             cs.queenPocketedByTeam = -1;
             cs.queenCovered = false;
-          } else if (typeof msg.queenPocketedByTeam === 'number' && typeof msg.queenCovered === 'boolean') {
-            cs.queenPocketedByTeam = msg.queenPocketedByTeam;
-            cs.queenCovered = msg.queenCovered;
-          } else if (queenCoin && queenCoin.pocketed) {
-            if (cs.queenPocketedByTeam < 0) {
-              cs.queenPocketedByTeam = cs.currentTurnSlot % 2;
-            }
-            cs.queenCovered = Boolean(queenCoin.y > 0.905);
           }
           cs.scoreTeam0 = blackPocketed;
           cs.scoreTeam1 = whitePocketed;
           const keepTurn = Boolean(msg.keepTurn);
-          const queenDone = !queenCoin || (queenCoin.pocketed && cs.queenCovered);
-          if (blackPocketed >= 9 && queenDone) {
+          if (blackPocketed >= 9) {
             cs.winnerTeam = 0;
             cs.phase = 'GAME_OVER';
-          } else if (whitePocketed >= 9 && queenDone) {
+          } else if (whitePocketed >= 9) {
             cs.winnerTeam = 1;
             cs.phase = 'GAME_OVER';
           } else {
