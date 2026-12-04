@@ -3510,28 +3510,29 @@ function safeSend(ws, payloadObj, priority = 'normal') {
   }
 }
 
-const MAX_CONCURRENT_VOICE_SPEAKERS = 3;
-const ACTIVE_SPEAKER_WINDOW_MS = 650;
+const MAX_CONCURRENT_VOICE_SPEAKERS = 4;
+const ACTIVE_SPEAKER_WINDOW_MS = 1600;
 
 function shouldForwardVoiceSpeaker(room, senderId, volume, nowMs) {
   if (!room || !senderId) return true;
-  const numVol = Number(volume);
-  // Drop near-silent background frames (< 2) to save egress on idle open mics
-  if (Number.isFinite(numVol) && numVol >= 0 && numVol < 2) {
-    return false;
-  }
   if (!room.activeSpeakers) room.activeSpeakers = new Map();
   for (const [uid, info] of room.activeSpeakers.entries()) {
     if (nowMs - info.lastAtMs > ACTIVE_SPEAKER_WINDOW_MS) {
       room.activeSpeakers.delete(uid);
     }
   }
-  const effectiveVol = Number.isFinite(numVol) && numVol > 0 ? numVol : 10;
+  const numVol = Number(volume);
+  const recentlyActive = room.activeSpeakers.has(senderId);
+  // Only drop strictly silent frames (<= 0) when speaker is not in an active talk-spurt
+  if (Number.isFinite(numVol) && numVol <= 0 && !recentlyActive) {
+    return false;
+  }
+  const effectiveVol = Number.isFinite(numVol) && numVol > 0 ? numVol : 6;
   room.activeSpeakers.set(senderId, { volume: effectiveVol, lastAtMs: nowMs });
   if (room.activeSpeakers.size <= MAX_CONCURRENT_VOICE_SPEAKERS) {
     return true;
   }
-  // Always prioritize the room Host when actively speaking; otherwise Top 3 loudest speakers pass
+  // Always prioritize the room Host when actively speaking; otherwise Top 4 loudest speakers pass
   if (senderId === room.hostId) {
     return true;
   }
@@ -9041,6 +9042,16 @@ wss.on('connection', (ws, req) => {
           const activeSlot = cs.slots[cs.currentTurnSlot];
           // Accept commit from active shooter or host/admin fallback on timeout
           if ((!activeSlot || activeSlot.userId !== actorId) && !isHostOrAdmin) break;
+          if (typeof msg.vx === 'number' && typeof msg.vy === 'number' && (Math.abs(msg.vx) > 0.01 || Math.abs(msg.vy) > 0.01)) {
+            if (!cs.lastShotAtMs || (nowMs - cs.lastShotAtMs > 2800)) {
+              cs.lastShotId = Number(cs.lastShotId || 0) + 1;
+            }
+            cs.lastShotStrikerX = Math.max(0.22, Math.min(0.78, Number(msg.strikerX ?? cs.strikerX ?? 0.5)));
+            cs.lastShotVx = Math.max(-4.5, Math.min(4.5, Number(msg.vx || 0)));
+            cs.lastShotVy = Math.max(-4.5, Math.min(4.5, Number(msg.vy || 0)));
+            cs.lastShotByUserId = actorId;
+            cs.lastShotAtMs = nowMs;
+          }
           if (Array.isArray(msg.coins) && msg.coins.length === 19) {
             cs.coins = msg.coins.map((c, idx) => ({
               id: Number(c?.id ?? idx),
