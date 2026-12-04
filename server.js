@@ -2918,6 +2918,138 @@ function pruneAndFormatRoomVideoState(room, nowMs = Date.now()) {
   };
 }
 
+function createInitialCarromCoins() {
+  const coins = [];
+  // 1 Red Queen at center (0.5, 0.5)
+  coins.push({ id: 0, type: 'QUEEN', x: 0.5, y: 0.5, pocketed: false });
+  // Inner ring of 6 coins alternating BLACK and WHITE
+  const r1 = 0.056;
+  let cid = 1;
+  for (let i = 0; i < 6; i++) {
+    const ang = (i * 60 - 90) * (Math.PI / 180);
+    const type = i % 2 === 0 ? 'BLACK' : 'WHITE';
+    coins.push({
+      id: cid++,
+      type,
+      x: Number((0.5 + Math.cos(ang) * r1).toFixed(4)),
+      y: Number((0.5 + Math.sin(ang) * r1).toFixed(4)),
+      pocketed: false,
+    });
+  }
+  // Outer ring of 12 coins (6 BLACK, 6 WHITE)
+  const r2 = 0.112;
+  const outerTypes = [
+    'WHITE', 'BLACK', 'WHITE', 'WHITE',
+    'BLACK', 'WHITE', 'BLACK', 'WHITE',
+    'BLACK', 'BLACK', 'WHITE', 'BLACK',
+  ];
+  for (let i = 0; i < 12; i++) {
+    const ang = (i * 30 - 90) * (Math.PI / 180);
+    coins.push({
+      id: cid++,
+      type: outerTypes[i],
+      x: Number((0.5 + Math.cos(ang) * r2).toFixed(4)),
+      y: Number((0.5 + Math.sin(ang) * r2).toFixed(4)),
+      pocketed: false,
+    });
+  }
+  return coins;
+}
+
+function createDefaultCarromSlots(mode = '1V1') {
+  const count = mode === '2V2' ? 4 : 2;
+  const slots = [];
+  for (let i = 0; i < count; i++) {
+    slots.push({
+      slotIndex: i,
+      teamIndex: i % 2, // 0 = Black Team, 1 = White Team
+      userId: '',
+      userName: '',
+      userAvatarUri: '',
+      isReady: false,
+    });
+  }
+  return slots;
+}
+
+function createInitialRoomCarromState() {
+  return {
+    isCarromMode: false,
+    gameMode: '1V1', // '1V1' or '2V2'
+    phase: 'LOBBY', // 'LOBBY' | 'PLAYING' | 'GAME_OVER'
+    entryFee: 0,
+    slots: createDefaultCarromSlots('1V1'),
+    currentTurnSlot: 0,
+    turnDeadlineServerMs: 0,
+    scoreTeam0: 0,
+    scoreTeam1: 0,
+    queenPocketedByTeam: -1,
+    queenCovered: false,
+    winnerTeam: -1,
+    strikerX: 0.5,
+    aimAngleDeg: -90,
+    aimPower: 0,
+    isAiming: false,
+    lastShotId: 0,
+    lastShotStrikerX: 0.5,
+    lastShotVx: 0,
+    lastShotVy: 0,
+    lastShotByUserId: '',
+    lastShotAtMs: 0,
+    coins: createInitialCarromCoins(),
+    updatedAtServerMs: Date.now(),
+  };
+}
+
+function formatRoomCarromState(room, nowMs = Date.now()) {
+  if (!room.carromState || typeof room.carromState !== 'object') {
+    room.carromState = createInitialRoomCarromState();
+  }
+  const cs = room.carromState;
+  const mode = cs.gameMode === '2V2' ? '2V2' : '1V1';
+  const expectedCount = mode === '2V2' ? 4 : 2;
+  if (!Array.isArray(cs.slots) || cs.slots.length !== expectedCount) {
+    cs.slots = createDefaultCarromSlots(mode);
+  }
+  const formattedSlots = cs.slots.map((s, idx) => ({
+    slotIndex: idx,
+    teamIndex: idx % 2,
+    userId: String(s?.userId || ''),
+    userName: String(s?.userName || '').slice(0, 60),
+    userAvatarUri: s?.userId
+      ? toLightweightMediaUrl(s?.userAvatarUri || '', 'avatar', s.userId)
+      : '',
+    isReady: Boolean(s?.isReady && s?.userId),
+  }));
+  return {
+    isCarromMode: Boolean(cs.isCarromMode),
+    gameMode: mode,
+    phase: String(cs.phase || 'LOBBY'),
+    entryFee: Math.max(0, Number(cs.entryFee || 0)),
+    slots: formattedSlots,
+    currentTurnSlot: Math.max(0, Math.min(expectedCount - 1, Number(cs.currentTurnSlot || 0))),
+    turnDeadlineServerMs: Number(cs.turnDeadlineServerMs || 0),
+    scoreTeam0: Math.max(0, Number(cs.scoreTeam0 || 0)),
+    scoreTeam1: Math.max(0, Number(cs.scoreTeam1 || 0)),
+    queenPocketedByTeam: Number(cs.queenPocketedByTeam ?? -1),
+    queenCovered: Boolean(cs.queenCovered),
+    winnerTeam: Number(cs.winnerTeam ?? -1),
+    strikerX: Number(cs.strikerX ?? 0.5),
+    aimAngleDeg: Number(cs.aimAngleDeg ?? -90),
+    aimPower: Number(cs.aimPower ?? 0),
+    isAiming: Boolean(cs.isAiming),
+    lastShotId: Number(cs.lastShotId || 0),
+    lastShotStrikerX: Number(cs.lastShotStrikerX ?? 0.5),
+    lastShotVx: Number(cs.lastShotVx || 0),
+    lastShotVy: Number(cs.lastShotVy || 0),
+    lastShotByUserId: String(cs.lastShotByUserId || ''),
+    lastShotAtMs: Number(cs.lastShotAtMs || 0),
+    coins: Array.isArray(cs.coins) ? cs.coins : createInitialCarromCoins(),
+    updatedAtServerMs: Number(cs.updatedAtServerMs || nowMs),
+    serverNowMs: nowMs,
+  };
+}
+
 function getOrCreateRoom(roomId, init = {}) {
   let room = rooms.get(roomId);
   if (!room) {
@@ -2947,6 +3079,9 @@ function getOrCreateRoom(roomId, init = {}) {
       videoState: init.videoState
         ? { ...createInitialRoomVideoState(), ...init.videoState }
         : createInitialRoomVideoState(),
+      carromState: init.carromState
+        ? { ...createInitialRoomCarromState(), ...init.carromState }
+        : createInitialRoomCarromState(),
       categoryTag: init.categoryTag || 'Hot Party',
       countryName: init.countryName || 'India',
       seats: createDefaultSeats(),
@@ -3364,6 +3499,7 @@ function buildRoomSnapshot(room) {
       messages: room.messages.slice(-60),
       rocketState: buildRocketStatePayload(room),
       videoState: pruneAndFormatRoomVideoState(room),
+      carromState: formatRoomCarromState(room),
     },
   };
 }
@@ -8450,10 +8586,22 @@ wss.on('connection', (ws, req) => {
         const room = roomId ? rooms.get(roomId) : null;
         if (!room) break;
         const actorId = String(meta.userId || msg.userId || '').trim();
+        const ownerId = getRoomHostOwnerId(room);
+        const isHostOrAdmin = Boolean(
+          actorId &&
+          (room.id === actorId ||
+            room.hostId === actorId ||
+            ownerId === actorId ||
+            (room.adminUsers || []).some((a) => a && String(a.userId || a.id || '') === actorId))
+        );
+        const action = String(msg.action || '').toUpperCase().trim();
+        // Normal users can only watch; only Room Owner or Admin can control Video/Music mode
+        if (!isHostOrAdmin && action !== 'UPDATE_META') {
+          break;
+        }
         const actorUser = actorId ? users.get(actorId) : null;
         const actorName = String(msg.userName || actorUser?.nickname || 'User').slice(0, 60);
         const actorAvatar = String(msg.userAvatarUri || actorUser?.avatarUri || '');
-        const action = String(msg.action || '').toUpperCase().trim();
         const nowMs = Date.now();
 
         if (!room.videoState || typeof room.videoState !== 'object') {
@@ -8682,6 +8830,264 @@ wss.on('connection', (ws, req) => {
           type: 'ROOM_VIDEO_STATE',
           roomId: room.id,
           videoState: formattedVideoState,
+          action,
+          actorId,
+          serverNowMs: nowMs,
+        });
+        break;
+      }
+
+      case 'CARROM_ROOM_ACTION': {
+        const roomId = String(msg.roomId || meta.roomId || '').trim();
+        const room = roomId ? rooms.get(roomId) : null;
+        if (!room) break;
+        const actorId = String(meta.userId || msg.userId || '').trim();
+        if (!actorId) break;
+        const ownerId = getRoomHostOwnerId(room);
+        const isHostOrAdmin = Boolean(
+          room.id === actorId ||
+          room.hostId === actorId ||
+          ownerId === actorId ||
+          (room.adminUsers || []).some((a) => a && String(a.userId || a.id || '') === actorId)
+        );
+        const action = String(msg.action || '').toUpperCase().trim();
+        const actorUser = users.get(actorId);
+        const actorName = String(msg.userName || actorUser?.nickname || 'Player').slice(0, 60);
+        const actorAvatar = String(msg.userAvatarUri || actorUser?.avatarUri || '');
+        const nowMs = Date.now();
+
+        if (!room.carromState || typeof room.carromState !== 'object') {
+          room.carromState = createInitialRoomCarromState();
+        }
+        const cs = room.carromState;
+        const mode = cs.gameMode === '2V2' ? '2V2' : '1V1';
+        const expectedSlots = mode === '2V2' ? 4 : 2;
+        if (!Array.isArray(cs.slots) || cs.slots.length !== expectedSlots) {
+          cs.slots = createDefaultCarromSlots(mode);
+        }
+
+        if (action === 'SET_CARROM_MODE') {
+          // Only Room Owner or Admin can open/close Carrom mode on the room stage
+          if (!isHostOrAdmin) break;
+          const enabled = Boolean(msg.enabled);
+          cs.isCarromMode = enabled;
+          if (enabled) {
+            // Turn off YouTube cinema mode if active so stage modes don't overlap
+            if (room.videoState && room.videoState.isVideoMode) {
+              room.videoState.isVideoMode = false;
+              room.videoState.isPlaying = false;
+              broadcastToRoom(room, {
+                type: 'ROOM_VIDEO_STATE',
+                roomId: room.id,
+                videoState: pruneAndFormatRoomVideoState(room, nowMs),
+                action: 'SET_VIDEO_MODE',
+                actorId,
+                serverNowMs: nowMs,
+              });
+            }
+            const reqMode = String(msg.gameMode || cs.gameMode || '1V1').toUpperCase() === '2V2' ? '2V2' : '1V1';
+            cs.gameMode = reqMode;
+            cs.phase = 'LOBBY';
+            cs.slots = createDefaultCarromSlots(reqMode);
+            cs.scoreTeam0 = 0;
+            cs.scoreTeam1 = 0;
+            cs.winnerTeam = -1;
+            cs.queenPocketedByTeam = -1;
+            cs.queenCovered = false;
+            cs.coins = createInitialCarromCoins();
+          } else {
+            cs.phase = 'LOBBY';
+            cs.slots = createDefaultCarromSlots(cs.gameMode);
+          }
+        } else if (action === 'SET_GAME_MODE') {
+          if (cs.phase !== 'LOBBY') break;
+          const nextMode = String(msg.gameMode || '1V1').toUpperCase() === '2V2' ? '2V2' : '1V1';
+          if (cs.gameMode !== nextMode) {
+            cs.gameMode = nextMode;
+            cs.slots = createDefaultCarromSlots(nextMode);
+          }
+        } else if (action === 'JOIN_SLOT') {
+          if (!cs.isCarromMode || cs.phase !== 'LOBBY') break;
+          const existingIdx = cs.slots.findIndex((s) => s && s.userId === actorId);
+          const requestedSlot = typeof msg.slotIndex === 'number' ? Math.floor(msg.slotIndex) : -1;
+          if (existingIdx >= 0 && requestedSlot >= 0 && requestedSlot < cs.slots.length && !cs.slots[requestedSlot].userId) {
+            // Move user to the tapped empty slot
+            cs.slots[existingIdx] = {
+              slotIndex: existingIdx,
+              teamIndex: existingIdx % 2,
+              userId: '',
+              userName: '',
+              userAvatarUri: '',
+              isReady: false,
+            };
+          } else if (existingIdx >= 0) {
+            break;
+          }
+          let targetIdx = -1;
+          if (requestedSlot >= 0 && requestedSlot < cs.slots.length && !cs.slots[requestedSlot].userId) {
+            targetIdx = requestedSlot;
+          } else {
+            targetIdx = cs.slots.findIndex((s) => !s.userId);
+          }
+          if (targetIdx >= 0) {
+            cs.slots[targetIdx] = {
+              slotIndex: targetIdx,
+              teamIndex: targetIdx % 2,
+              userId: actorId,
+              userName: actorName,
+              userAvatarUri: actorAvatar,
+              isReady: false,
+            };
+          }
+        } else if (action === 'QUIT_SLOT') {
+          if (cs.phase === 'LOBBY') {
+            const idx = cs.slots.findIndex((s) => s && s.userId === actorId);
+            if (idx >= 0) {
+              cs.slots[idx] = {
+                slotIndex: idx,
+                teamIndex: idx % 2,
+                userId: '',
+                userName: '',
+                userAvatarUri: '',
+                isReady: false,
+              };
+            }
+          } else if (cs.phase === 'PLAYING') {
+            const idx = cs.slots.findIndex((s) => s && s.userId === actorId);
+            if (idx >= 0) {
+              const forfeitTeam = idx % 2;
+              cs.winnerTeam = forfeitTeam === 0 ? 1 : 0;
+              cs.phase = 'GAME_OVER';
+            }
+          }
+        } else if (action === 'TOGGLE_READY') {
+          if (!cs.isCarromMode || cs.phase !== 'LOBBY') break;
+          let idx = cs.slots.findIndex((s) => s && s.userId === actorId);
+          if (idx < 0) {
+            // Auto-join first empty slot if user taps Ready directly
+            idx = cs.slots.findIndex((s) => !s.userId);
+            if (idx >= 0) {
+              cs.slots[idx] = {
+                slotIndex: idx,
+                teamIndex: idx % 2,
+                userId: actorId,
+                userName: actorName,
+                userAvatarUri: actorAvatar,
+                isReady: true,
+              };
+            }
+          } else {
+            cs.slots[idx].isReady = !cs.slots[idx].isReady;
+          }
+          const allFilledAndReady = cs.slots.every((s) => Boolean(s && s.userId && s.isReady));
+          if (allFilledAndReady) {
+            cs.phase = 'PLAYING';
+            cs.currentTurnSlot = 0;
+            cs.turnDeadlineServerMs = nowMs + 25000;
+            cs.scoreTeam0 = 0;
+            cs.scoreTeam1 = 0;
+            cs.queenPocketedByTeam = -1;
+            cs.queenCovered = false;
+            cs.winnerTeam = -1;
+            cs.strikerX = 0.5;
+            cs.aimAngleDeg = -90;
+            cs.aimPower = 0;
+            cs.isAiming = false;
+            cs.coins = createInitialCarromCoins();
+          }
+        } else if (action === 'AIM_UPDATE') {
+          if (cs.phase !== 'PLAYING') break;
+          const activeSlot = cs.slots[cs.currentTurnSlot];
+          if (!activeSlot || activeSlot.userId !== actorId) break;
+          if (typeof msg.strikerX === 'number') {
+            cs.strikerX = Math.max(0.22, Math.min(0.78, Number(msg.strikerX)));
+          }
+          if (typeof msg.aimAngleDeg === 'number') {
+            cs.aimAngleDeg = Number(msg.aimAngleDeg);
+          }
+          if (typeof msg.aimPower === 'number') {
+            cs.aimPower = Math.max(0, Math.min(1, Number(msg.aimPower)));
+          }
+          if (typeof msg.isAiming === 'boolean') {
+            cs.isAiming = msg.isAiming;
+          }
+          cs.updatedAtServerMs = nowMs;
+          // Lightweight broadcast without DB write for 0% server disk/CPU overhead
+          broadcastToRoom(room, {
+            type: 'ROOM_CARROM_STATE',
+            roomId: room.id,
+            carromState: formatRoomCarromState(room, nowMs),
+            action,
+            actorId,
+            serverNowMs: nowMs,
+          });
+          break;
+        } else if (action === 'SHOOT') {
+          if (cs.phase !== 'PLAYING') break;
+          const activeSlot = cs.slots[cs.currentTurnSlot];
+          if (!activeSlot || activeSlot.userId !== actorId) break;
+          cs.strikerX = Math.max(0.22, Math.min(0.78, Number(msg.strikerX ?? cs.strikerX ?? 0.5)));
+          cs.lastShotId = Number(cs.lastShotId || 0) + 1;
+          cs.lastShotStrikerX = cs.strikerX;
+          cs.lastShotVx = Math.max(-2.5, Math.min(2.5, Number(msg.vx || 0)));
+          cs.lastShotVy = Math.max(-2.5, Math.min(2.5, Number(msg.vy || 0)));
+          cs.lastShotByUserId = actorId;
+          cs.lastShotAtMs = nowMs;
+          cs.isAiming = false;
+          cs.aimPower = 0;
+          cs.turnDeadlineServerMs = nowMs + 28000;
+        } else if (action === 'COMMIT_TURN') {
+          if (cs.phase !== 'PLAYING') break;
+          const activeSlot = cs.slots[cs.currentTurnSlot];
+          // Accept commit from active shooter or host/admin fallback on timeout
+          if ((!activeSlot || activeSlot.userId !== actorId) && !isHostOrAdmin) break;
+          if (Array.isArray(msg.coins) && msg.coins.length === 19) {
+            cs.coins = msg.coins.map((c, idx) => ({
+              id: Number(c?.id ?? idx),
+              type: c?.type === 'QUEEN' ? 'QUEEN' : (c?.type === 'WHITE' ? 'WHITE' : 'BLACK'),
+              x: Math.max(0.05, Math.min(0.95, Number(c?.x ?? 0.5))),
+              y: Math.max(0.05, Math.min(0.95, Number(c?.y ?? 0.5))),
+              pocketed: Boolean(c?.pocketed),
+            }));
+          }
+          const blackPocketed = cs.coins.filter((c) => c.type === 'BLACK' && c.pocketed).length;
+          const whitePocketed = cs.coins.filter((c) => c.type === 'WHITE' && c.pocketed).length;
+          cs.scoreTeam0 = blackPocketed;
+          cs.scoreTeam1 = whitePocketed;
+          const keepTurn = Boolean(msg.keepTurn);
+          if (blackPocketed >= 9) {
+            cs.winnerTeam = 0;
+            cs.phase = 'GAME_OVER';
+          } else if (whitePocketed >= 9) {
+            cs.winnerTeam = 1;
+            cs.phase = 'GAME_OVER';
+          } else {
+            if (!keepTurn) {
+              cs.currentTurnSlot = (cs.currentTurnSlot + 1) % cs.slots.length;
+            }
+            cs.strikerX = 0.5;
+            cs.isAiming = false;
+            cs.aimPower = 0;
+            cs.turnDeadlineServerMs = nowMs + 25000;
+          }
+        } else if (action === 'PLAY_AGAIN') {
+          cs.phase = 'LOBBY';
+          cs.slots = createDefaultCarromSlots(cs.gameMode);
+          cs.scoreTeam0 = 0;
+          cs.scoreTeam1 = 0;
+          cs.winnerTeam = -1;
+          cs.queenPocketedByTeam = -1;
+          cs.queenCovered = false;
+          cs.coins = createInitialCarromCoins();
+        }
+
+        cs.updatedAtServerMs = nowMs;
+        room.updatedAt = nowMs;
+        firestoreStore.markRoomDirty(room.id);
+        broadcastToRoom(room, {
+          type: 'ROOM_CARROM_STATE',
+          roomId: room.id,
+          carromState: formatRoomCarromState(room, nowMs),
           action,
           actorId,
           serverNowMs: nowMs,
