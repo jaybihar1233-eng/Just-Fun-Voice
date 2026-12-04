@@ -1259,6 +1259,199 @@ function findUserActiveRoomId(userId) {
   return '';
 }
 
+function getRoomHostOwnerId(room) {
+  if (!room) return '';
+  return String(room.hostId || room.id || '').trim();
+}
+
+function getActiveRoomBanEntry(room, userId, nowMs = Date.now()) {
+  if (!room || !userId || !Array.isArray(room.bannedUsers)) return null;
+  const uid = String(userId).trim();
+  const ownerId = getRoomHostOwnerId(room);
+  if (!uid || (ownerId && uid === ownerId)) return null;
+  return (
+    room.bannedUsers.find((b) => {
+      if (!b || String(b.userId || '').trim() !== uid) return false;
+      return Boolean(b.isPermanent) || Number(b.banUntilTimestamp || 0) > nowMs;
+    }) || null
+  );
+}
+
+function isPairRoomPermanentlyBanned(uidA, uidB) {
+  const a = String(uidA || '').trim();
+  const b = String(uidB || '').trim();
+  if (!a || !b || a === b) return false;
+  for (const room of rooms.values()) {
+    const ownerId = getRoomHostOwnerId(room);
+    if (ownerId === a) {
+      const ban = getActiveRoomBanEntry(room, b);
+      if (ban && ban.isPermanent) return true;
+    } else if (ownerId === b) {
+      const ban = getActiveRoomBanEntry(room, a);
+      if (ban && ban.isPermanent) return true;
+    }
+  }
+  return false;
+}
+
+function isPairInteractionBlocked(uidA, uidB) {
+  const a = String(uidA || '').trim();
+  const b = String(uidB || '').trim();
+  if (!a || !b || a === b) return false;
+  if (blockedUsers.get(a)?.has(b) || blockedUsers.get(b)?.has(a)) return true;
+  return isPairRoomPermanentlyBanned(a, b);
+}
+
+function getInteractionBlockedIdsForUser(userId) {
+  const uid = String(userId || '').trim();
+  if (!uid) return [];
+  const result = new Set();
+  const myBlocked = blockedUsers.get(uid);
+  if (myBlocked) {
+    for (const tid of myBlocked.keys()) {
+      if (tid && tid !== uid) result.add(String(tid));
+    }
+  }
+  for (const [otherUid, otherMap] of blockedUsers.entries()) {
+    if (otherUid !== uid && otherMap?.has(uid)) {
+      result.add(String(otherUid));
+    }
+  }
+  for (const room of rooms.values()) {
+    const ownerId = getRoomHostOwnerId(room);
+    if (ownerId === uid) {
+      if (Array.isArray(room.bannedUsers)) {
+        for (const b of room.bannedUsers) {
+          const buid = String(b?.userId || '').trim();
+          if (buid && buid !== uid && Boolean(b?.isPermanent)) {
+            result.add(buid);
+          }
+        }
+      }
+    } else if (ownerId) {
+      const ban = getActiveRoomBanEntry(room, uid);
+      if (ban && ban.isPermanent) {
+        result.add(ownerId);
+      }
+    }
+  }
+  return Array.from(result);
+}
+
+function getUserBannedRoomsList(userId) {
+  const uid = String(userId || '').trim();
+  if (!uid) return [];
+  const nowMs = Date.now();
+  const list = [];
+  const seenRoomIds = new Set();
+  for (const room of rooms.values()) {
+    const ownerId = getRoomHostOwnerId(room);
+    if (ownerId && ownerId === uid) continue;
+    const ban = getActiveRoomBanEntry(room, uid, nowMs);
+    if (ban) {
+      seenRoomIds.add(room.id);
+      list.push({
+        roomId: room.id,
+        isPermanent: Boolean(ban.isPermanent),
+        banUntilTimestamp: Number(ban.banUntilTimestamp || 0),
+      });
+    } else if (ownerId && isPairInteractionBlocked(ownerId, uid)) {
+      seenRoomIds.add(room.id);
+      list.push({
+        roomId: room.id,
+        isPermanent: true,
+        banUntilTimestamp: Number.MAX_SAFE_INTEGER,
+      });
+    }
+  }
+  return list;
+}
+
+function severMutualFollowBetween(uidA, uidB) {
+  const a = String(uidA || '').trim();
+  const b = String(uidB || '').trim();
+  if (!a || !b || a === b) return false;
+  const aFollowedB = Boolean(userFollowing.get(a)?.delete(b));
+  const bFollowersHadA = Boolean(userFollowers.get(b)?.delete(a));
+  const bFollowedA = Boolean(userFollowing.get(b)?.delete(a));
+  const aFollowersHadB = Boolean(userFollowers.get(a)?.delete(b));
+
+  const alertsA = userFollowAlerts.get(a);
+  if (Array.isArray(alertsA)) {
+    userFollowAlerts.set(a, alertsA.filter((al) => String(al.fromUserId) !== b));
+  }
+  const alertsB = userFollowAlerts.get(b);
+  if (Array.isArray(alertsB)) {
+    userFollowAlerts.set(b, alertsB.filter((al) => String(al.fromUserId) !== a));
+  }
+
+  sendToUser(a, {
+    type: 'FOLLOW_STATE_UPDATED',
+    peerUserId: b,
+    isFollowedByMe: false,
+    isFollowingMe: false,
+    isMutualFollow: false,
+    severedByBlock: true,
+  });
+  sendToUser(b, {
+    type: 'FOLLOW_STATE_UPDATED',
+    peerUserId: a,
+    isFollowedByMe: false,
+    isFollowingMe: false,
+    isMutualFollow: false,
+    severedByBlock: true,
+  });
+
+  if (aFollowedB || bFollowersHadA || bFollowedA || aFollowersHadB) {
+    firestoreStore.markUserDirty(a);
+    firestoreStore.markUserDirty(b);
+    return true;
+  }
+  return false;
+}
+
+function buildHiddenUserSummary(targetUserId, viewerId = '') {
+  const uid = String(targetUserId || '');
+  const viewerBlockedMap = viewerId ? blockedUsers.get(String(viewerId)) : null;
+  return {
+    userId: uid,
+    user8DigitId: uid,
+    nickname: 'Unavailable User',
+    avatarUri: '',
+    gender: 'Boy',
+    bio: 'Profile and actions are hidden.',
+    birthday: '2004-01-01',
+    country: 'India',
+    level: 0,
+    totalCharmPoints: 0,
+    followersCount: 0,
+    followingCount: 0,
+    visitorsCount: 0,
+    isFollowedByMe: false,
+    isBlockedByMe: viewerBlockedMap ? viewerBlockedMap.has(uid) : false,
+    isProfileHidden: true,
+    isBlockedInteraction: true,
+    inRoomId: '',
+    equippedFrameId: '',
+    equippedFrameUrl: '',
+    equippedFrameScalePercent: 128,
+    equippedVehicleId: '',
+    equippedVehicleName: '',
+    ownedFrameIds: [],
+    ownedVehicleIds: [],
+    equippedBubbleId: '',
+    equippedMicWaveId: '',
+    equippedMicWaveColorHex: null,
+    equippedSpecialId: '',
+    bgUrl: '',
+    unlockedMedalIds: [],
+    equippedMedalIds: [],
+    medalProgress: {},
+    receivedGifts: [],
+    photos: [],
+  };
+}
+
 function buildUserSummary(u, viewerId = '') {
   if (!u || !u.userId) return null;
   const uid = String(u.userId);
@@ -1267,6 +1460,7 @@ function buildUserSummary(u, viewerId = '') {
   const visitorsArr = userVisitors.get(uid);
   const viewerFollowingSet = viewerId ? userFollowing.get(String(viewerId)) : null;
   const viewerBlockedMap = viewerId ? blockedUsers.get(String(viewerId)) : null;
+  const interactionBlocked = Boolean(viewerId && String(viewerId) !== uid && isPairInteractionBlocked(viewerId, uid));
 
   const inv = pruneAndSyncUserStore(uid);
   const activeOwnedEntries = Array.from(inv.items.values())
@@ -1300,9 +1494,11 @@ function buildUserSummary(u, viewerId = '') {
     followersCount: followersSet ? followersSet.size : 0,
     followingCount: followingSet ? followingSet.size : 0,
     visitorsCount: Math.max((userEverVisitedBy.get(uid)?.size || 0), visitorsArr ? visitorsArr.length : 0),
-    isFollowedByMe: viewerFollowingSet ? viewerFollowingSet.has(uid) : false,
+    isFollowedByMe: interactionBlocked ? false : (viewerFollowingSet ? viewerFollowingSet.has(uid) : false),
     isBlockedByMe: viewerBlockedMap ? viewerBlockedMap.has(uid) : false,
-    inRoomId: findUserActiveRoomId(uid),
+    isProfileHidden: false,
+    isBlockedInteraction: interactionBlocked,
+    inRoomId: interactionBlocked ? '' : findUserActiveRoomId(uid),
     equippedFrameId: u.equippedFrameId || '',
     equippedFrameUrl: u.equippedFrameUrl || '',
     equippedFrameScalePercent: Number(u.equippedFrameScalePercent || 128),
@@ -1430,6 +1626,9 @@ function buildSocialSnapshotForUser(userId) {
   const alertsList = (userFollowAlerts.get(uid) || []).slice(0, 30);
   const sysNotices = getOrInitSystemNotices(uid).slice(0, 30);
 
+  const bannedFromRooms = getUserBannedRoomsList(uid);
+  const interactionBlockedUserIds = getInteractionBlockedIdsForUser(uid);
+
   return {
     type: 'SOCIAL_STATE_SYNC',
     userId: uid,
@@ -1445,6 +1644,8 @@ function buildSocialSnapshotForUser(userId) {
     dmThreads: myThreads,
     totalUnreadDm,
     blockedUsers: blockedList,
+    bannedFromRooms,
+    interactionBlockedUserIds,
     dmPrivacy: userDmPrivacy.get(uid) || 'ALL',
     followAlerts: alertsList,
     systemNotifications: sysNotices,
@@ -1555,8 +1756,11 @@ function searchRoomsAndUsers(rawQuery, viewerId = '') {
     const id8 = String(u.user8DigitId || uid);
     const name = String(u.nickname || '');
     if (!q || uid.toLowerCase().includes(q) || id8.toLowerCase().includes(q) || name.toLowerCase().includes(q)) {
-      const summary = buildUserSummary(u, viewerId);
-      if (summary) matchedUsers.push(summary);
+      const isHiddenUser = Boolean(viewerId && uid && uid !== String(viewerId) && isPairInteractionBlocked(viewerId, uid));
+      if (!isHiddenUser) {
+        const summary = buildUserSummary(u, viewerId);
+        if (summary) matchedUsers.push(summary);
+      }
 
       // Ensure every matching user also has a searchable Room entry in the Room tab (like Masti Search!)
       if (!matchedRoomsMap.has(uid)) {
@@ -6541,6 +6745,13 @@ wss.on('connection', (ws, req) => {
         const viewerUserId = String(msg.viewerUserId || meta.userId || '');
         const targetUserId = String(msg.targetUserId || '');
         if (!targetUserId) break;
+        if (viewerUserId && viewerUserId !== targetUserId && isPairInteractionBlocked(viewerUserId, targetUserId)) {
+          safeSend(ws, {
+            type: 'USER_PROFILE_DETAIL',
+            profile: buildHiddenUserSummary(targetUserId, viewerUserId),
+          });
+          break;
+        }
         const shouldRecordVisit = msg.recordVisit !== false;
         if (shouldRecordVisit) {
           recordProfileVisit(viewerUserId, targetUserId);
@@ -6585,6 +6796,18 @@ wss.on('connection', (ws, req) => {
         if (!fromUserId || !targetUserId || fromUserId === targetUserId) break;
         if (isUserRestricted(fromUserId)) {
           sendRestrictedActionDenied(ws, fromUserId, 'Follow');
+          break;
+        }
+        if (isPairInteractionBlocked(fromUserId, targetUserId)) {
+          safeSend(ws, {
+            type: 'FOLLOW_STATE_UPDATED',
+            peerUserId: targetUserId,
+            isFollowedByMe: false,
+            isFollowingMe: false,
+            isMutualFollow: false,
+            severedByBlock: true,
+          });
+          pushSocialSyncToUser(fromUserId);
           break;
         }
 
@@ -6718,6 +6941,7 @@ wss.on('connection', (ws, req) => {
         const fromUserId = String(msg.fromUserId || meta.userId || '');
         const toUserId = String(msg.toUserId || '');
         if (!fromUserId || !toUserId || toUserId === '10000') break;
+        if (isPairInteractionBlocked(fromUserId, toUserId)) break;
         sendToUser(toUserId, {
           type: 'DM_TYPING',
           fromUserId,
@@ -6775,11 +6999,9 @@ wss.on('connection', (ws, req) => {
           dmThreads.set(threadKey, thread);
         }
 
-        // Enforce real block, DM privacy & 5-Message Mutual Follow rules for user-to-user chat
+        // Enforce real block, permanent room ban block, DM privacy & 5-Message Mutual Follow rules for user-to-user chat
         if (toUserId !== '10000') {
-          const receiverBlocked = blockedUsers.get(toUserId);
-          const senderBlocked = blockedUsers.get(fromUserId);
-          if ((receiverBlocked && receiverBlocked.has(fromUserId)) || (senderBlocked && senderBlocked.has(toUserId))) {
+          if (isPairInteractionBlocked(fromUserId, toUserId)) {
             safeSend(ws, {
               type: 'DM_REJECTED',
               peerUserId: toUserId,
@@ -6993,8 +7215,35 @@ wss.on('connection', (ws, req) => {
           avatarUri: msg.targetAvatarUri || targetProf.avatarUri || '',
           blockedAtMs: Date.now(),
         });
+        severMutualFollowBetween(fromUserId, targetUserId);
+        // If target is currently inside blocker's room (or blocker is inside target's room), kick immediately
+        for (const room of rooms.values()) {
+          const ownerId = getRoomHostOwnerId(room);
+          if ((ownerId === fromUserId && room.activeClients.has(targetUserId)) ||
+              (ownerId === targetUserId && room.activeClients.has(fromUserId))) {
+            const kickUid = ownerId === fromUserId ? targetUserId : fromUserId;
+            const kickWs = room.activeClients.get(kickUid);
+            if (kickWs) {
+              const kMeta = clientMeta.get(kickWs);
+              if (kMeta && kMeta.roomId === room.id) kMeta.roomId = '';
+            }
+            userRoomStayTracking.delete(kickUid);
+            removeUserFromRoom(kickWs || null, room.id, kickUid);
+            sendToUser(kickUid, {
+              type: 'ROOM_JOIN_REJECTED',
+              roomId: room.id,
+              userId: kickUid,
+              isPermanent: true,
+              kickedLive: true,
+              reason: 'You are permanently blocked from entering this room.',
+            });
+          }
+        }
         firestoreStore.markUserDirty(fromUserId);
+        firestoreStore.markUserDirty(targetUserId);
+        firestoreStore.flushDirtyState().catch(() => {});
         pushSocialSyncToUser(fromUserId);
+        pushSocialSyncToUser(targetUserId);
         break;
       }
 
@@ -7009,6 +7258,7 @@ wss.on('connection', (ws, req) => {
         blockedUsers.get(fromUserId)?.delete(targetUserId);
         firestoreStore.markUserDirty(fromUserId);
         pushSocialSyncToUser(fromUserId);
+        pushSocialSyncToUser(targetUserId);
         break;
       }
 
@@ -7166,6 +7416,16 @@ wss.on('connection', (ws, req) => {
         if (!fromUserId || coinsSpent <= 0) break;
         if (isUserRestricted(fromUserId)) {
           sendRestrictedActionDenied(ws, fromUserId, 'Send Gift');
+          break;
+        }
+        if (uniqueTargets.some((tUid) => tUid && tUid !== fromUserId && isPairInteractionBlocked(fromUserId, tUid))) {
+          safeSend(ws, {
+            type: 'WALLET_ACTION_RESULT',
+            action: 'SPEND',
+            success: false,
+            error: 'Action blocked: cannot send gift to this user.',
+          });
+          pushWalletSyncToUser(fromUserId);
           break;
         }
         if (meta.userId && fromUserId !== meta.userId) break;
@@ -7604,35 +7864,63 @@ wss.on('connection', (ws, req) => {
         const { roomId, userId, title, announcement, isHost, hostName, hostAvatarUri } = msg;
         if (!roomId || !userId) break;
 
-        const timerKey = `${roomId}:${userId}`;
+        const cleanJoinRoomId = String(roomId);
+        const cleanJoinUserId = String(userId);
+        const existingCheckRoom = rooms.get(cleanJoinRoomId);
+        const checkOwnerId = existingCheckRoom ? getRoomHostOwnerId(existingCheckRoom) : cleanJoinRoomId;
+        if (cleanJoinUserId !== checkOwnerId) {
+          const activeBan = existingCheckRoom ? getActiveRoomBanEntry(existingCheckRoom, cleanJoinUserId) : null;
+          const pairBlocked = isPairInteractionBlocked(checkOwnerId, cleanJoinUserId);
+          if (activeBan || pairBlocked) {
+            const isPerm = Boolean(activeBan?.isPermanent || pairBlocked);
+            const banUntilTs = Number(activeBan?.banUntilTimestamp || 0);
+            const remainingMins = Math.max(1, Math.floor(Math.max(60000, banUntilTs - Date.now()) / 60000));
+            const rejectReason = isPerm
+              ? 'You are permanently blocked from entering this room.'
+              : `You have been banned from this room. Please try again after ${remainingMins} minutes.`;
+            safeSend(ws, {
+              type: 'ROOM_JOIN_REJECTED',
+              roomId: cleanJoinRoomId,
+              userId: cleanJoinUserId,
+              isPermanent: isPerm,
+              banUntilTimestamp: banUntilTs,
+              kickedLive: false,
+              reason: rejectReason,
+            });
+            pushSocialSyncToUser(cleanJoinUserId);
+            break;
+          }
+        }
+
+        const timerKey = `${cleanJoinRoomId}:${cleanJoinUserId}`;
         if (pendingDisconnectTimers.has(timerKey)) {
           clearTimeout(pendingDisconnectTimers.get(timerKey));
           pendingDisconnectTimers.delete(timerKey);
         }
 
-        if (meta.roomId && meta.roomId !== roomId) {
-          removeUserFromRoom(ws, meta.roomId, meta.userId || userId);
+        if (meta.roomId && meta.roomId !== cleanJoinRoomId) {
+          removeUserFromRoom(ws, meta.roomId, meta.userId || cleanJoinUserId);
         }
 
-        meta.userId = String(userId);
-        meta.roomId = String(roomId);
+        meta.userId = cleanJoinUserId;
+        meta.roomId = cleanJoinRoomId;
         addUserSocket(meta.userId, ws);
 
-        const room = getOrCreateRoom(roomId, {
+        const room = getOrCreateRoom(cleanJoinRoomId, {
           title,
           announcement,
-          hostId: isHost ? userId : roomId,
+          hostId: isHost ? cleanJoinUserId : cleanJoinRoomId,
           hostName,
           hostAvatarUri,
         });
 
         // O(1) cleanup of any previous room held by other sockets of this same user (avoids scanning all rooms)
-        const existingUserSockets = userSockets.get(String(userId));
+        const existingUserSockets = userSockets.get(cleanJoinUserId);
         if (existingUserSockets) {
           for (const otherWs of existingUserSockets) {
             const otherMeta = clientMeta.get(otherWs);
-            if (otherMeta && otherMeta.roomId && otherMeta.roomId !== roomId) {
-              removeUserFromRoom(otherWs, otherMeta.roomId, userId);
+            if (otherMeta && otherMeta.roomId && otherMeta.roomId !== cleanJoinRoomId) {
+              removeUserFromRoom(otherWs, otherMeta.roomId, cleanJoinUserId);
             }
           }
         }
@@ -7640,23 +7928,23 @@ wss.on('connection', (ws, req) => {
         if (isHost) {
           if (title) room.title = title;
           if (announcement) room.announcement = announcement;
-          room.hostId = userId;
+          room.hostId = cleanJoinUserId;
           if (hostName) room.hostName = hostName;
           if (hostAvatarUri && !String(hostAvatarUri).includes('/api/media/')) {
             room.hostAvatarUri = hostAvatarUri;
           }
-          syncEquippedThemeToHostRooms(userId, false);
+          syncEquippedThemeToHostRooms(cleanJoinUserId, false);
         }
 
-        const wasAlreadyInRoom = room.activeClients.has(userId);
-        room.activeClients.set(userId, ws);
-        if (room.mutedListeners) room.mutedListeners.delete(userId);
+        const wasAlreadyInRoom = room.activeClients.has(cleanJoinUserId);
+        room.activeClients.set(cleanJoinUserId, ws);
+        if (room.mutedListeners) room.mutedListeners.delete(cleanJoinUserId);
         room.updatedAt = Date.now();
-        const prevStay = userRoomStayTracking.get(String(userId));
-        if (!prevStay || prevStay.roomId !== String(roomId)) {
+        const prevStay = userRoomStayTracking.get(cleanJoinUserId);
+        if (!prevStay || prevStay.roomId !== cleanJoinRoomId) {
           const nowTs = Date.now();
-          userRoomStayTracking.set(String(userId), {
-            roomId: String(roomId),
+          userRoomStayTracking.set(cleanJoinUserId, {
+            roomId: cleanJoinRoomId,
             joinedAtMs: nowTs,
             lastClaimAtMs: nowTs,
           });
@@ -7735,6 +8023,11 @@ wss.on('connection', (ws, req) => {
           }
         }
 
+        if (seatActorId && getActiveRoomBanEntry(room, seatActorId)) {
+          safeSend(ws, buildRoomSnapshot(room));
+          break;
+        }
+
         room.seats = room.seats.map((serverSeat, idx) => {
           const localSeat = updatedSeats[idx] || serverSeat;
           const serverOccId = serverSeat.occupiedUserId || null;
@@ -7789,9 +8082,18 @@ wss.on('connection', (ws, req) => {
         const { roomId, fields } = msg;
         const room = rooms.get(roomId);
         if (!room || !fields) break;
-        if (meta.userId && isUserRestricted(meta.userId)) {
-          sendRestrictedActionDenied(ws, meta.userId, 'Room Settings');
+        const actorUid = String(meta.userId || '');
+        if (actorUid && isUserRestricted(actorUid)) {
+          sendRestrictedActionDenied(ws, actorUid, 'Room Settings');
           break;
+        }
+
+        const prevBanMap = new Map();
+        if (Array.isArray(room.bannedUsers)) {
+          for (const prevB of room.bannedUsers) {
+            const pUid = String(prevB?.userId || '').trim();
+            if (pUid) prevBanMap.set(pUid, prevB);
+          }
         }
 
         const allowedKeys = [
@@ -7826,11 +8128,132 @@ wss.on('connection', (ws, req) => {
             }
           }
         }
+
+        let liveClientsOrSeatsModified = false;
+        const socialSyncTargets = new Set();
+        if (fields.bannedUsers !== undefined) {
+          const ownerId = getRoomHostOwnerId(room);
+          if (ownerId) socialSyncTargets.add(ownerId);
+          if (actorUid) socialSyncTargets.add(actorUid);
+
+          const nextBanList = Array.isArray(room.bannedUsers) ? room.bannedUsers : [];
+          const nextBanMap = new Map();
+          const nowMs = Date.now();
+          let anyFollowSevered = false;
+
+          for (const ban of nextBanList) {
+            const bUid = String(ban?.userId || '').trim();
+            if (!bUid || (ownerId && bUid === ownerId)) continue;
+            nextBanMap.set(bUid, ban);
+
+            const isPerm = Boolean(ban.isPermanent);
+            const untilTs = Number(ban.banUntilTimestamp || 0);
+            const isActiveBan = isPerm || untilTs > nowMs;
+            if (!isActiveBan) continue;
+
+            // Immediately remove banned user from room active clients & seats if currently inside
+            if (room.activeClients.has(bUid)) {
+              const bWs = room.activeClients.get(bUid);
+              if (bWs) {
+                const bMeta = clientMeta.get(bWs);
+                if (bMeta && bMeta.roomId === room.id) bMeta.roomId = '';
+              }
+              const bSockets = userSockets.get(bUid);
+              if (bSockets) {
+                for (const sWs of bSockets) {
+                  const sMeta = clientMeta.get(sWs);
+                  if (sMeta && sMeta.roomId === room.id) sMeta.roomId = '';
+                }
+              }
+              room.activeClients.delete(bUid);
+              room.mutedListeners?.delete(bUid);
+              room.activeSpeakers?.delete(bUid);
+              userRoomStayTracking.delete(bUid);
+              liveClientsOrSeatsModified = true;
+
+              const remMins = Math.max(1, Math.floor(Math.max(60000, untilTs - nowMs) / 60000));
+              sendToUser(bUid, {
+                type: 'ROOM_JOIN_REJECTED',
+                roomId: room.id,
+                userId: bUid,
+                isPermanent: isPerm,
+                banUntilTimestamp: untilTs,
+                kickedLive: true,
+                reason: isPerm
+                  ? 'You are permanently blocked from entering this room.'
+                  : `You have been banned from this room. Please try again after ${remMins} minutes.`,
+              });
+              broadcastToRoom(room, {
+                type: 'WEBRTC_SIGNAL',
+                roomId: room.id,
+                fromPeerId: bUid,
+                toPeerId: 'ALL',
+                signalType: 'PEER_LEFT',
+              });
+            }
+
+            if (Array.isArray(room.seats)) {
+              room.seats = room.seats.map((seat) => {
+                if (seat && seat.occupiedUserId === bUid) {
+                  liveClientsOrSeatsModified = true;
+                  return {
+                    ...seat,
+                    occupiedUserId: null,
+                    occupiedNickname: null,
+                    occupiedAvatarUri: null,
+                    occupiedFrameUrl: null,
+                    occupiedFrameScalePercent: 128,
+                    isSpeaking: false,
+                    isMuted: Boolean(seat.isForceMuted),
+                  };
+                }
+                return seat;
+              });
+            }
+
+            const prevBan = prevBanMap.get(bUid);
+            const newlyPermBanned = isPerm && (!prevBan || !prevBan.isPermanent);
+            if (newlyPermBanned) {
+              if (ownerId && severMutualFollowBetween(ownerId, bUid)) {
+                anyFollowSevered = true;
+              }
+              if (actorUid && actorUid !== ownerId && actorUid !== bUid && severMutualFollowBetween(actorUid, bUid)) {
+                anyFollowSevered = true;
+              }
+              socialSyncTargets.add(bUid);
+              firestoreStore.markUserDirty(bUid);
+              if (ownerId) firestoreStore.markUserDirty(ownerId);
+            } else if (!prevBan) {
+              socialSyncTargets.add(bUid);
+            }
+          }
+
+          // Any unbanned user also needs fresh SOCIAL_STATE_SYNC so their bannedFromRooms & block status clear immediately
+          for (const prevUid of prevBanMap.keys()) {
+            if (!nextBanMap.has(prevUid)) {
+              socialSyncTargets.add(prevUid);
+            }
+          }
+
+          if (anyFollowSevered || socialSyncTargets.size > 0) {
+            firestoreStore.flushDirtyState().catch(() => {});
+          }
+        }
+
         room.updatedAt = Date.now();
         firestoreStore.markRoomDirty(room.id);
         broadcastToRoom(room, buildRoomSnapshot(room));
-        if (fields.title !== undefined || fields.hostName !== undefined || fields.hostAvatarUri !== undefined || fields.roomPassword !== undefined) {
+        if (
+          liveClientsOrSeatsModified ||
+          fields.title !== undefined ||
+          fields.hostName !== undefined ||
+          fields.hostAvatarUri !== undefined ||
+          fields.roomPassword !== undefined
+        ) {
           broadcastLiveRoomsToHome();
+        }
+        for (const tUid of socialSyncTargets) {
+          pushSocialSyncToUser(tUid);
         }
         break;
       }
@@ -7841,6 +8264,9 @@ wss.on('connection', (ws, req) => {
         if (!room || !message) break;
         const isSystemOrEnter = Boolean(message.isEnterRoom || message.isSystem);
         const msgSenderId = String(message.senderId || meta.userId || '');
+        if (!isSystemOrEnter && msgSenderId && getActiveRoomBanEntry(room, msgSenderId)) {
+          break;
+        }
         if (!isSystemOrEnter && msgSenderId && isUserRestricted(msgSenderId)) {
           sendRestrictedActionDenied(ws, msgSenderId, 'Room Chat');
           break;
@@ -8542,6 +8968,10 @@ wss.on('connection', (ws, req) => {
         }
         if (targetUserId === uid) {
           safeSend(ws, { type: 'STORE_ACTION_RESULT', action: 'GIFT', success: false, error: 'You cannot send a Store gift to yourself. Use Buy instead.' });
+          break;
+        }
+        if (isPairInteractionBlocked(uid, targetUserId)) {
+          safeSend(ws, { type: 'STORE_ACTION_RESULT', action: 'GIFT', success: false, error: 'Action blocked: cannot send Store gift to this user.' });
           break;
         }
         if (!itemSpec || itemSpec.active === false || !durationMult) {
