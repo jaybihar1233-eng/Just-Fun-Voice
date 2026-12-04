@@ -278,6 +278,36 @@ function serializeRoomDoc(roomId) {
       ...b,
       avatarUri: b.avatarUri && String(b.avatarUri).startsWith('http') ? b.avatarUri : '',
     })),
+    videoState: room.videoState
+      ? {
+          isVideoMode: Boolean(room.videoState.isVideoMode),
+          currentVideoId: String(room.videoState.currentVideoId || ''),
+          currentTitle: String(room.videoState.currentTitle || ''),
+          currentThumbnailUrl: String(room.videoState.currentThumbnailUrl || ''),
+          currentDurationSec: Number(room.videoState.currentDurationSec || 0),
+          currentDurationText: String(room.videoState.currentDurationText || ''),
+          addedByUserId: String(room.videoState.addedByUserId || ''),
+          addedByName: String(room.videoState.addedByName || ''),
+          isPlaying: Boolean(room.videoState.isPlaying),
+          positionSec: Number(room.videoState.positionSec || 0),
+          updatedAtServerMs: Number(room.videoState.updatedAtServerMs || Date.now()),
+          playlist: (room.videoState.playlist || []).slice(0, 20).map((p) => ({
+            id: String(p.id || ''),
+            videoId: String(p.videoId || ''),
+            title: String(p.title || '').slice(0, 180),
+            durationSec: Number(p.durationSec || 0),
+            durationText: String(p.durationText || ''),
+            thumbnailUrl: String(p.thumbnailUrl || ''),
+            addedByUserId: String(p.addedByUserId || ''),
+            addedByName: String(p.addedByName || '').slice(0, 60),
+            addedByAvatarUri:
+              p.addedByAvatarUri && String(p.addedByAvatarUri).startsWith('http')
+                ? p.addedByAvatarUri
+                : '',
+            addedAtMs: Number(p.addedAtMs || Date.now()),
+          })),
+        }
+      : null,
     contributions: {
       daily: formatPeriod(room.roomContributions?.daily),
       weekly: formatPeriod(room.roomContributions?.weekly),
@@ -642,6 +672,13 @@ function applyHydratedRoom(doc) {
   if (Array.isArray(doc.adminUsers)) room.adminUsers = doc.adminUsers;
   if (Array.isArray(doc.bannedChatUserIds)) room.bannedChatUserIds = doc.bannedChatUserIds;
   if (Array.isArray(doc.bannedUsers)) room.bannedUsers = doc.bannedUsers;
+  if (doc.videoState && typeof doc.videoState === 'object') {
+    room.videoState = {
+      ...(room.videoState || {}),
+      ...doc.videoState,
+      playlist: Array.isArray(doc.videoState.playlist) ? doc.videoState.playlist : [],
+    };
+  }
   if (Array.isArray(doc.messages)) room.messages = doc.messages;
   if (doc.contributions) {
     ['daily', 'weekly', 'monthly'].forEach((p) => {

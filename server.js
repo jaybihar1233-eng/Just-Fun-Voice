@@ -2819,6 +2819,105 @@ function computeRocketLaunchRewards(level, sortedContribs, room) {
   return { rewardsByUser, expByUser, winners, totalPoolCoins };
 }
 
+const YOUTUBE_PLAYLIST_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+const YOUTUBE_PLAYLIST_MAX_ITEMS = 20;
+
+function formatYoutubeDurationText(sec) {
+  const total = Math.max(0, Math.floor(Number(sec || 0)));
+  if (total <= 0) return '';
+  const hrs = Math.floor(total / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  const pad = (n) => (n < 10 ? `0${n}` : `${n}`);
+  return hrs > 0 ? `${hrs}:${pad(mins)}:${pad(secs)}` : `${pad(mins)}:${pad(secs)}`;
+}
+
+function createInitialRoomVideoState() {
+  return {
+    isVideoMode: false,
+    currentVideoId: '',
+    currentTitle: '',
+    currentThumbnailUrl: '',
+    currentDurationSec: 0,
+    currentDurationText: '',
+    addedByUserId: '',
+    addedByName: '',
+    addedByAvatarUri: '',
+    isPlaying: false,
+    positionSec: 0,
+    updatedAtServerMs: Date.now(),
+    playlist: [],
+  };
+}
+
+function pruneAndFormatRoomVideoState(room, nowMs = Date.now()) {
+  if (!room.videoState || typeof room.videoState !== 'object') {
+    room.videoState = createInitialRoomVideoState();
+  }
+  const vs = room.videoState;
+  const rawList = Array.isArray(vs.playlist) ? vs.playlist : [];
+  const validList = [];
+  for (const item of rawList) {
+    if (!item || !item.videoId) continue;
+    const addedAt = Number(item.addedAtMs || nowMs);
+    if (nowMs - addedAt > YOUTUBE_PLAYLIST_RETENTION_MS) continue;
+    const durSec = Math.max(0, Math.floor(Number(item.durationSec || 0)));
+    validList.push({
+      id: String(item.id || `yt_${item.videoId}`),
+      videoId: String(item.videoId).trim(),
+      title: String(item.title || 'YouTube Video').slice(0, 180),
+      durationSec: durSec,
+      durationText: String(item.durationText || formatYoutubeDurationText(durSec) || ''),
+      thumbnailUrl: String(
+        item.thumbnailUrl || `https://i.ytimg.com/vi/${String(item.videoId).trim()}/hqdefault.jpg`
+      ),
+      addedByUserId: String(item.addedByUserId || ''),
+      addedByName: String(item.addedByName || 'User').slice(0, 60),
+      addedByAvatarUri: toLightweightMediaUrl(
+        item.addedByAvatarUri || '',
+        'avatar',
+        item.addedByUserId || ''
+      ),
+      addedAtMs: addedAt,
+    });
+    if (validList.length >= YOUTUBE_PLAYLIST_MAX_ITEMS) break;
+  }
+  vs.playlist = validList;
+
+  let livePos = Math.max(0, Number(vs.positionSec || 0));
+  if (vs.isPlaying && vs.currentVideoId && Number(vs.updatedAtServerMs || 0) > 0) {
+    const elapsedSec = Math.max(0, (nowMs - Number(vs.updatedAtServerMs)) / 1000);
+    livePos += elapsedSec;
+    const maxDur = Number(vs.currentDurationSec || 0);
+    if (maxDur > 0 && livePos > maxDur) {
+      livePos = maxDur;
+    }
+  }
+
+  return {
+    isVideoMode: Boolean(vs.isVideoMode),
+    currentVideoId: String(vs.currentVideoId || ''),
+    currentTitle: String(vs.currentTitle || ''),
+    currentThumbnailUrl: String(vs.currentThumbnailUrl || ''),
+    currentDurationSec: Math.max(0, Math.floor(Number(vs.currentDurationSec || 0))),
+    currentDurationText: String(
+      vs.currentDurationText || formatYoutubeDurationText(vs.currentDurationSec) || ''
+    ),
+    addedByUserId: String(vs.addedByUserId || ''),
+    addedByName: String(vs.addedByName || ''),
+    addedByAvatarUri: toLightweightMediaUrl(
+      vs.addedByAvatarUri || '',
+      'avatar',
+      vs.addedByUserId || ''
+    ),
+    isPlaying: Boolean(vs.isPlaying && vs.currentVideoId && vs.isVideoMode),
+    positionSec: Number(livePos.toFixed(2)),
+    updatedAtServerMs: nowMs,
+    playlist: validList,
+    serverNowMs: nowMs,
+  };
+}
+
 function getOrCreateRoom(roomId, init = {}) {
   let room = rooms.get(roomId);
   if (!room) {
@@ -2845,6 +2944,9 @@ function getOrCreateRoom(roomId, init = {}) {
         monthly: new Map(),
       },
       rocketState: createInitialRocketState(),
+      videoState: init.videoState
+        ? { ...createInitialRoomVideoState(), ...init.videoState }
+        : createInitialRoomVideoState(),
       categoryTag: init.categoryTag || 'Hot Party',
       countryName: init.countryName || 'India',
       seats: createDefaultSeats(),
@@ -3261,6 +3363,7 @@ function buildRoomSnapshot(room) {
       seats: enrichedSeats,
       messages: room.messages.slice(-60),
       rocketState: buildRocketStatePayload(room),
+      videoState: pruneAndFormatRoomVideoState(room),
     },
   };
 }
@@ -8332,13 +8435,257 @@ wss.on('connection', (ws, req) => {
           actorId &&
           (room.id === actorId ||
             room.hostId === actorId ||
-            (room.adminUsers || []).some((a) => a && String(a.userId || '') === actorId))
+            (room.adminUsers || []).some((a) => a && String(a.userId || a.id || '') === actorId))
         );
         if (!isHostOrAdmin) break;
         room.chatClearedAt = clearedAtMs || Date.now();
         room.messages = [];
         firestoreStore.markRoomDirty(room.id);
         broadcastToRoom(room, buildRoomSnapshot(room));
+        break;
+      }
+
+      case 'YOUTUBE_ROOM_ACTION': {
+        const roomId = String(msg.roomId || meta.roomId || '').trim();
+        const room = roomId ? rooms.get(roomId) : null;
+        if (!room) break;
+        const actorId = String(meta.userId || msg.userId || '').trim();
+        const actorUser = actorId ? users.get(actorId) : null;
+        const actorName = String(msg.userName || actorUser?.nickname || 'User').slice(0, 60);
+        const actorAvatar = String(msg.userAvatarUri || actorUser?.avatarUri || '');
+        const action = String(msg.action || '').toUpperCase().trim();
+        const nowMs = Date.now();
+
+        if (!room.videoState || typeof room.videoState !== 'object') {
+          room.videoState = createInitialRoomVideoState();
+        }
+        // Prune >7-day playlist entries before applying action
+        pruneAndFormatRoomVideoState(room, nowMs);
+        const vs = room.videoState;
+
+        const computeCurrentLivePos = () => {
+          let pos = Math.max(0, Number(vs.positionSec || 0));
+          if (vs.isPlaying && vs.currentVideoId && Number(vs.updatedAtServerMs || 0) > 0) {
+            pos += Math.max(0, (nowMs - Number(vs.updatedAtServerMs)) / 1000);
+            if (vs.currentDurationSec > 0 && pos > vs.currentDurationSec) {
+              pos = vs.currentDurationSec;
+            }
+          }
+          return pos;
+        };
+
+        const applyVideoItemAsCurrent = (item, autoPlay = true) => {
+          if (!item || !item.videoId) {
+            vs.currentVideoId = '';
+            vs.currentTitle = '';
+            vs.currentThumbnailUrl = '';
+            vs.currentDurationSec = 0;
+            vs.currentDurationText = '';
+            vs.addedByUserId = '';
+            vs.addedByName = '';
+            vs.addedByAvatarUri = '';
+            vs.isPlaying = false;
+            vs.positionSec = 0;
+            vs.updatedAtServerMs = nowMs;
+            return;
+          }
+          vs.currentVideoId = String(item.videoId).trim();
+          vs.currentTitle = String(item.title || 'YouTube Video').slice(0, 180);
+          vs.currentThumbnailUrl = String(
+            item.thumbnailUrl || `https://i.ytimg.com/vi/${vs.currentVideoId}/hqdefault.jpg`
+          );
+          vs.currentDurationSec = Math.max(0, Math.floor(Number(item.durationSec || 0)));
+          vs.currentDurationText = String(
+            item.durationText || formatYoutubeDurationText(vs.currentDurationSec) || ''
+          );
+          vs.addedByUserId = String(item.addedByUserId || actorId);
+          vs.addedByName = String(item.addedByName || actorName);
+          vs.addedByAvatarUri = String(item.addedByAvatarUri || actorAvatar);
+          vs.isPlaying = Boolean(autoPlay && vs.isVideoMode);
+          vs.positionSec = 0;
+          vs.updatedAtServerMs = nowMs;
+        };
+
+        if (action === 'SET_VIDEO_MODE') {
+          const enabled = Boolean(msg.enabled);
+          vs.isVideoMode = enabled;
+          if (!enabled) {
+            // Closing video mode clears active stage video while keeping 7-day playlist intact
+            applyVideoItemAsCurrent(null, false);
+          } else {
+            // Opening video mode starts at the stage prompt ("Choose a YouTube music/video...")
+            // unless an explicit videoId was passed
+            if (!msg.keepCurrentVideo) {
+              applyVideoItemAsCurrent(null, false);
+            }
+          }
+        } else if (action === 'ADD_VIDEO') {
+          const videoId = String(msg.videoId || '').trim();
+          if (!videoId) break;
+          const durSec = Math.max(0, Math.floor(Number(msg.durationSec || 0)));
+          const durText = String(msg.durationText || formatYoutubeDurationText(durSec) || '').trim();
+          const title = String(msg.title || 'YouTube Video').trim().slice(0, 180);
+          const thumb = String(
+            msg.thumbnailUrl || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`
+          ).trim();
+
+          if (!Array.isArray(vs.playlist)) vs.playlist = [];
+          const existingIdx = vs.playlist.findIndex((it) => it && it.videoId === videoId);
+          let targetItem;
+          if (existingIdx >= 0) {
+            targetItem = {
+              ...vs.playlist[existingIdx],
+              title: title || vs.playlist[existingIdx].title,
+              durationSec: durSec || vs.playlist[existingIdx].durationSec || 0,
+              durationText: durText || vs.playlist[existingIdx].durationText || '',
+              thumbnailUrl: thumb || vs.playlist[existingIdx].thumbnailUrl,
+              addedByUserId: actorId || vs.playlist[existingIdx].addedByUserId,
+              addedByName: actorName || vs.playlist[existingIdx].addedByName,
+              addedByAvatarUri: actorAvatar || vs.playlist[existingIdx].addedByAvatarUri,
+              addedAtMs: nowMs,
+            };
+            vs.playlist[existingIdx] = targetItem;
+          } else {
+            if (vs.playlist.length >= YOUTUBE_PLAYLIST_MAX_ITEMS) {
+              vs.playlist.shift();
+            }
+            targetItem = {
+              id: `yt_${nowMs}_${Math.random().toString(36).slice(2, 6)}`,
+              videoId,
+              title,
+              durationSec: durSec,
+              durationText: durText,
+              thumbnailUrl: thumb,
+              addedByUserId: actorId,
+              addedByName: actorName,
+              addedByAvatarUri: actorAvatar,
+              addedAtMs: nowMs,
+            };
+            vs.playlist.push(targetItem);
+          }
+          vs.isVideoMode = true;
+          if (msg.playImmediately !== false || !vs.currentVideoId) {
+            applyVideoItemAsCurrent(targetItem, true);
+          }
+        } else if (action === 'SELECT_VIDEO') {
+          const itemId = String(msg.itemId || '').trim();
+          const videoId = String(msg.videoId || '').trim();
+          const found = (vs.playlist || []).find(
+            (it) => it && ((itemId && it.id === itemId) || (videoId && it.videoId === videoId))
+          );
+          if (found) {
+            vs.isVideoMode = true;
+            applyVideoItemAsCurrent(found, true);
+          } else if (videoId) {
+            vs.isVideoMode = true;
+            applyVideoItemAsCurrent(
+              {
+                videoId,
+                title: msg.title || 'YouTube Video',
+                durationSec: msg.durationSec || 0,
+                durationText: msg.durationText || '',
+                thumbnailUrl: msg.thumbnailUrl || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+                addedByUserId: actorId,
+                addedByName: actorName,
+                addedByAvatarUri: actorAvatar,
+              },
+              true
+            );
+          }
+        } else if (action === 'REMOVE_VIDEO') {
+          const itemId = String(msg.itemId || '').trim();
+          const videoId = String(msg.videoId || '').trim();
+          if (!Array.isArray(vs.playlist)) vs.playlist = [];
+          const removeIdx = vs.playlist.findIndex(
+            (it) => it && ((itemId && it.id === itemId) || (videoId && it.videoId === videoId))
+          );
+          if (removeIdx >= 0) {
+            const removed = vs.playlist[removeIdx];
+            vs.playlist.splice(removeIdx, 1);
+            if (removed && removed.videoId === vs.currentVideoId) {
+              if (vs.playlist.length > 0) {
+                const nextIdx = removeIdx < vs.playlist.length ? removeIdx : 0;
+                applyVideoItemAsCurrent(vs.playlist[nextIdx], true);
+              } else {
+                applyVideoItemAsCurrent(null, false);
+              }
+            }
+          }
+        } else if (action === 'PLAY_PAUSE') {
+          if (vs.currentVideoId) {
+            const currentPos =
+              typeof msg.positionSec === 'number' && msg.positionSec >= 0
+                ? Number(msg.positionSec)
+                : computeCurrentLivePos();
+            vs.positionSec = Math.max(0, currentPos);
+            vs.isPlaying = Boolean(msg.isPlaying);
+            vs.updatedAtServerMs = nowMs;
+          }
+        } else if (action === 'SEEK') {
+          if (vs.currentVideoId) {
+            vs.positionSec = Math.max(0, Number(msg.positionSec || 0));
+            if (typeof msg.isPlaying === 'boolean') {
+              vs.isPlaying = msg.isPlaying;
+            }
+            vs.updatedAtServerMs = nowMs;
+          }
+        } else if (action === 'NEXT_VIDEO' || action === 'VIDEO_ENDED') {
+          if (
+            action === 'VIDEO_ENDED' &&
+            msg.endedVideoId &&
+            String(msg.endedVideoId) !== String(vs.currentVideoId)
+          ) {
+            break;
+          }
+          const list = Array.isArray(vs.playlist) ? vs.playlist : [];
+          if (list.length > 0) {
+            const curIdx = list.findIndex((it) => it && it.videoId === vs.currentVideoId);
+            const nextIdx = curIdx >= 0 ? (curIdx + 1) % list.length : 0;
+            applyVideoItemAsCurrent(list[nextIdx], true);
+          } else {
+            vs.isPlaying = false;
+            vs.positionSec = 0;
+            vs.updatedAtServerMs = nowMs;
+          }
+        } else if (action === 'UPDATE_META') {
+          const videoId = String(msg.videoId || '').trim();
+          const durSec = Math.max(0, Math.floor(Number(msg.durationSec || 0)));
+          const title = String(msg.title || '').trim().slice(0, 180);
+          if (videoId) {
+            if (vs.currentVideoId === videoId) {
+              if (durSec > 0) {
+                vs.currentDurationSec = durSec;
+                vs.currentDurationText = formatYoutubeDurationText(durSec);
+              }
+              if (title && (!vs.currentTitle || vs.currentTitle === 'YouTube Video')) {
+                vs.currentTitle = title;
+              }
+            }
+            for (const item of vs.playlist || []) {
+              if (item && item.videoId === videoId) {
+                if (durSec > 0) {
+                  item.durationSec = durSec;
+                  item.durationText = formatYoutubeDurationText(durSec);
+                }
+                if (title && (!item.title || item.title === 'YouTube Video')) {
+                  item.title = title;
+                }
+              }
+            }
+          }
+        }
+
+        room.updatedAt = nowMs;
+        firestoreStore.markRoomDirty(room.id);
+        const formattedVideoState = pruneAndFormatRoomVideoState(room, nowMs);
+        broadcastToRoom(room, {
+          type: 'ROOM_VIDEO_STATE',
+          roomId: room.id,
+          videoState: formattedVideoState,
+          action,
+          actorId,
+          serverNowMs: nowMs,
+        });
         break;
       }
 
