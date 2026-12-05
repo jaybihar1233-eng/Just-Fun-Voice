@@ -6494,12 +6494,18 @@ app.post('/api/verify-image', express.json({ limit: '6mb' }), async (req, res) =
     }
 
     // 3. Require server-side GEMINI_API_KEY (fail-closed if unconfigured)
-    const geminiApiKey = String(process.env.GEMINI_API_KEY || '').trim();
+    const geminiApiKey = String(
+      process.env.GEMINI_API_KEY ||
+      process.env.GOOGLE_API_KEY ||
+      process.env.GOOGLE_GEMINI_API_KEY ||
+      ''
+    ).trim();
     if (!geminiApiKey) {
       console.error('[VerifyImage] GEMINI_API_KEY is not configured on the server — failing closed.');
       return res.status(503).json({
         approved: false,
         verdict: 'UNSAFE',
+        code: 'GEMINI_KEY_NOT_CONFIGURED',
         reason: 'Image moderation service unavailable.',
       });
     }
