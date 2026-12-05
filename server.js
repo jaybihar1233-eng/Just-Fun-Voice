@@ -881,30 +881,139 @@ function getGreedyCurrentRoundInfo(nowMs = Date.now()) {
   return { nowMs, roundNumber, elapsedMs };
 }
 
-function getGreedyWinningOutcomeForRound(roundNumber) {
+// Balanced server-authoritative Greedy Baby weights (out of 10,000 = 100.00%):
+// 5x Fruits (0..3): 19.25% each = 77.00% total
+// Big Side (4..7): 10x=9.75%, 15x=6.40%, 25x=3.85%, 45x=2.05% = 22.05% total
+// Rare Combos: All Fruit (8) = 0.70% (~1 in 143 rounds), All Pizza (9) = 0.25% (~1 in 400 rounds)
+const GREEDY_OUTCOME_WEIGHTS = [1925, 1925, 1925, 1925, 975, 640, 385, 205, 70, 25];
+const GREEDY_TARGET_RTP = 0.89; // ~11% healthy house margin
+const greedyLockedOutcomes = new Map(); // Map<roundNumber, winningFoodId>
+let greedyHousePoolBalance = 0;
+
+function getGreedyBaseWeightedOutcome(roundNumber) {
   const hmac = crypto
     .createHmac('sha256', GREEDY_HMAC_SECRET)
-    .update(`greedy_v2:${Math.floor(roundNumber)}`)
+    .update(`greedy_v3:${Math.floor(roundNumber)}`)
     .digest();
-  const r = hmac.readUInt32BE(0) % 100;
-  if (r < 17) return 0;
-  if (r < 34) return 1;
-  if (r < 51) return 2;
-  if (r < 68) return 3;
-  if (r < 78) return 4;
-  if (r < 85) return 5;
-  if (r < 90) return 6;
-  if (r < 93) return 7;
-  if (r < 97) return 8; // Fruit Salad (0,1,2,3)
-  return 9;             // Pizza Platter (4,5,6,7)
+  const r = hmac.readUInt32BE(0) % 10000;
+  let acc = 0;
+  for (let id = 0; id < GREEDY_OUTCOME_WEIGHTS.length; id++) {
+    acc += GREEDY_OUTCOME_WEIGHTS[id];
+    if (r < acc) return id;
+  }
+  return 0;
+}
+
+function calcGreedyOutcomeTotalPayout(outcomeId, slotTotals) {
+  const winSlots = getGreedyWinningSlots(outcomeId);
+  let payout = 0;
+  for (const sId of winSlots) {
+    const betAmt = Number(slotTotals[sId] || 0);
+    if (betAmt > 0) {
+      payout += betAmt * (GREEDY_SLOT_MULTIPLIERS[sId] || 5);
+    }
+  }
+  return payout;
+}
+
+function getGreedyWinningOutcomeForRound(roundNumber, slotTotals = null, totalRoundWager = 0) {
+  const rNum = Math.floor(roundNumber);
+  if (greedyLockedOutcomes.has(rNum)) {
+    return greedyLockedOutcomes.get(rNum);
+  }
+
+  const baseOutcome = getGreedyBaseWeightedOutcome(rNum);
+
+  // If no bets were placed in this round, use the pure balanced server probability
+  if (!slotTotals || totalRoundWager <= 0) {
+    return baseOutcome;
+  }
+
+  // Smart server pool protection: allow big wins / combos naturally whenever the live pool supports them,
+  // and prevent heavy bets from draining the game economy when pool margin is low.
+  const maxSafePayout = Math.max(0, greedyHousePoolBalance) + Math.floor(totalRoundWager * GREEDY_TARGET_RTP);
+  const basePayout = calcGreedyOutcomeTotalPayout(baseOutcome, slotTotals);
+
+  let chosenOutcome = baseOutcome;
+  if (basePayout > maxSafePayout) {
+    const hmac2 = crypto
+      .createHmac('sha256', GREEDY_HMAC_SECRET)
+      .update(`greedy_pool_v3:${rNum}`)
+      .digest();
+    const seed = hmac2.readUInt32BE(0);
+
+    // Prefer safe single outcomes (0..7) weighted by their natural probabilities (5x favored)
+    const safeCandidates = [];
+    let safeWeightSum = 0;
+    for (let id = 0; id <= 7; id++) {
+      if (calcGreedyOutcomeTotalPayout(id, slotTotals) <= maxSafePayout) {
+        const w = GREEDY_OUTCOME_WEIGHTS[id];
+        safeCandidates.push({ id, w });
+        safeWeightSum += w;
+      }
+    }
+
+    if (safeCandidates.length > 0 && safeWeightSum > 0) {
+      const pick = seed % safeWeightSum;
+      let acc = 0;
+      chosenOutcome = safeCandidates[0].id;
+      for (const c of safeCandidates) {
+        acc += c.w;
+        if (pick < acc) {
+          chosenOutcome = c.id;
+          break;
+        }
+      }
+    } else {
+      // Edge case (e.g., bets spread across all 8 slots): choose among lowest-payout single slots
+      let minPayout = Infinity;
+      for (let id = 0; id <= 7; id++) {
+        const p = calcGreedyOutcomeTotalPayout(id, slotTotals);
+        if (p < minPayout) minPayout = p;
+      }
+      const minCandidates = [];
+      let minWeightSum = 0;
+      for (let id = 0; id <= 7; id++) {
+        if (calcGreedyOutcomeTotalPayout(id, slotTotals) === minPayout) {
+          const w = GREEDY_OUTCOME_WEIGHTS[id];
+          minCandidates.push({ id, w });
+          minWeightSum += w;
+        }
+      }
+      if (minCandidates.length > 0 && minWeightSum > 0) {
+        const pick = seed % minWeightSum;
+        let acc = 0;
+        chosenOutcome = minCandidates[0].id;
+        for (const c of minCandidates) {
+          acc += c.w;
+          if (pick < acc) {
+            chosenOutcome = c.id;
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  greedyLockedOutcomes.set(rNum, chosenOutcome);
+  for (const oldRound of greedyLockedOutcomes.keys()) {
+    if (oldRound < rNum - 40) greedyLockedOutcomes.delete(oldRound);
+  }
+  return chosenOutcome;
 }
 
 function getGreedyResultHistory(latestCompletedRound) {
   const arr = [];
   for (let i = 0; i < 8; i++) {
-    const r = latestCompletedRound - i;
+    const r = Math.floor(latestCompletedRound) - i;
     if (r >= 0) {
-      arr.push(getGreedyWinningOutcomeForRound(r));
+      if (greedyLockedOutcomes.has(r)) {
+        arr.push(greedyLockedOutcomes.get(r));
+      } else if (greedySettlements.has(r)) {
+        arr.push(greedySettlements.get(r).winningFoodId);
+      } else {
+        arr.push(getGreedyBaseWeightedOutcome(r));
+      }
     }
   }
   return arr;
@@ -1004,13 +1113,20 @@ function computeAndCacheGreedySettlement(roundNumber) {
     return greedySettlements.get(roundNumber);
   }
   ensureGreedyDayFresh();
-  const winningFoodId = getGreedyWinningOutcomeForRound(roundNumber);
+  const roundSlotTotals = computeGreedySlotTotals(roundNumber);
+  let preTotalWager = 0;
+  for (let s = 0; s < 8; s++) {
+    preTotalWager += Number(roundSlotTotals[s] || 0);
+  }
+  const winningFoodId = getGreedyWinningOutcomeForRound(roundNumber, roundSlotTotals, preTotalWager);
+  greedyLockedOutcomes.set(Math.floor(roundNumber), winningFoodId);
   const winningSlots = getGreedyWinningSlots(winningFoodId);
   const bettors = greedyRoundBets.get(roundNumber);
   const allWinners = [];
   const userWinAmountsById = {};
   const userBetTotalsById = {};
   let totalRoundWager = 0;
+  let totalRoundPayout = 0;
   let anyPersistentChange = false;
 
   if (bettors) {
@@ -1034,6 +1150,7 @@ function computeAndCacheGreedySettlement(roundNumber) {
         }
       }
       userWinAmountsById[b.userId] = winAmount;
+      totalRoundPayout += winAmount;
 
       if (winAmount > 0) {
         const prevBal = getOrInitGreedyBalance(b.userId);
@@ -1075,6 +1192,10 @@ function computeAndCacheGreedySettlement(roundNumber) {
   }
 
   if (totalRoundWager > 0) {
+    // Update live server house pool balance (target ~89% RTP, ~11% house margin)
+    const poolDelta = Math.floor(totalRoundWager * GREEDY_TARGET_RTP) - totalRoundPayout;
+    greedyHousePoolBalance = Math.max(-5000000, Math.min(500000000, greedyHousePoolBalance + poolDelta));
+
     // 5% of total coins wagered in each round grows the live Global Ranking Jackpot Pool
     const poolIncrement = Math.max(10, Math.floor(totalRoundWager * 0.05));
     greedyTodayJackpotPool = Math.floor(Number(greedyTodayJackpotPool || 0)) + poolIncrement;
