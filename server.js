@@ -3620,6 +3620,7 @@ function buildRoomSnapshot(room) {
   const resolvedRoomCoverUri = validRoomDp
     ? toLightweightMediaUrl(validRoomDp, 'room', room.id)
     : toLightweightMediaUrl(validHostUserDp, 'avatar', hostUid);
+  const hostIsRestricted = isUserRestricted(hostUid);
   return {
     type: 'ROOM_STATE',
     room: {
@@ -3632,8 +3633,8 @@ function buildRoomSnapshot(room) {
       hostFrameUrl: hostFrame.url,
       hostFrameScalePercent: hostFrame.scale,
       hostMicWaveColorHex,
-      isHostOnOtherSeat: room.isHostOnOtherSeat,
-      isHostMuted: room.isHostMuted,
+      isHostOnOtherSeat: hostIsRestricted ? true : room.isHostOnOtherSeat,
+      isHostMuted: hostIsRestricted ? true : room.isHostMuted,
       themeDrawableResId: room.themeDrawableResId,
       roomThemeItemId: effectiveRoomThemeItemId,
       roomThemeUrl: effectiveRoomThemeUrl,
@@ -4598,6 +4599,12 @@ function forceStandUpRestrictedUser(uid) {
   if (!cleanId) return;
   for (const r of rooms.values()) {
     let changed = false;
+    const rHostId = String(r.hostId || r.id || '').trim();
+    if (rHostId === cleanId && (!r.isHostOnOtherSeat || !r.isHostMuted)) {
+      r.isHostOnOtherSeat = true;
+      r.isHostMuted = true;
+      changed = true;
+    }
     if (Array.isArray(r.seats)) {
       r.seats = r.seats.map((seat) => {
         if (seat && String(seat.occupiedUserId || '') === cleanId) {
