@@ -9005,6 +9005,9 @@ wss.on('connection', (ws, req) => {
           }
           if (typeof msg.aimAngleDeg === 'number') {
             cs.aimAngleDeg = Number(msg.aimAngleDeg);
+            if (cs.aimAngleDeg > 500) {
+              cs.turnDeadlineServerMs = Math.max(Number(cs.turnDeadlineServerMs || 0), nowMs + 7000);
+            }
           }
           if (typeof msg.aimPower === 'number') {
             cs.aimPower = Math.max(0, Math.min(1, Number(msg.aimPower)));
@@ -9030,8 +9033,8 @@ wss.on('connection', (ws, req) => {
           cs.strikerX = Math.max(0.22, Math.min(0.78, Number(msg.strikerX ?? cs.strikerX ?? 0.5)));
           cs.lastShotId = Number(cs.lastShotId || 0) + 1;
           cs.lastShotStrikerX = cs.strikerX;
-          cs.lastShotVx = Math.max(-4.5, Math.min(4.5, Number(msg.vx || 0)));
-          cs.lastShotVy = Math.max(-4.5, Math.min(4.5, Number(msg.vy || 0)));
+          cs.lastShotVx = Math.max(-5.0, Math.min(5.0, Number(msg.vx || 0)));
+          cs.lastShotVy = Math.max(-5.0, Math.min(5.0, Number(msg.vy || 0)));
           cs.lastShotByUserId = actorId;
           cs.lastShotAtMs = nowMs;
           cs.isAiming = false;
@@ -9042,16 +9045,6 @@ wss.on('connection', (ws, req) => {
           const activeSlot = cs.slots[cs.currentTurnSlot];
           // Accept commit from active shooter or host/admin fallback on timeout
           if ((!activeSlot || activeSlot.userId !== actorId) && !isHostOrAdmin) break;
-          if (typeof msg.vx === 'number' && typeof msg.vy === 'number' && (Math.abs(msg.vx) > 0.01 || Math.abs(msg.vy) > 0.01)) {
-            if (!cs.lastShotAtMs || (nowMs - cs.lastShotAtMs > 2800)) {
-              cs.lastShotId = Number(cs.lastShotId || 0) + 1;
-            }
-            cs.lastShotStrikerX = Math.max(0.22, Math.min(0.78, Number(msg.strikerX ?? cs.strikerX ?? 0.5)));
-            cs.lastShotVx = Math.max(-4.5, Math.min(4.5, Number(msg.vx || 0)));
-            cs.lastShotVy = Math.max(-4.5, Math.min(4.5, Number(msg.vy || 0)));
-            cs.lastShotByUserId = actorId;
-            cs.lastShotAtMs = nowMs;
-          }
           if (Array.isArray(msg.coins) && msg.coins.length === 19) {
             cs.coins = msg.coins.map((c, idx) => ({
               id: Number(c?.id ?? idx),
