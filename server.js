@@ -5,30 +5,36 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 
-// Auto-load backend/.env (without overriding already-set process.env values)
+// Auto-load .env from backend/, project root, or cwd (without overriding already-set non-empty env values)
 (function loadLocalDotEnv() {
-  try {
-    const envPath = path.join(__dirname, '.env');
-    if (!fs.existsSync(envPath)) return;
-    const lines = fs.readFileSync(envPath, 'utf8').split(/\r?\n/);
-    for (const rawLine of lines) {
-      const line = rawLine.trim();
-      if (!line || line.startsWith('#')) continue;
-      const eqIdx = line.indexOf('=');
-      if (eqIdx <= 0) continue;
-      const key = line.slice(0, eqIdx).trim();
-      let val = line.slice(eqIdx + 1).trim();
-      if (
-        (val.startsWith('"') && val.endsWith('"')) ||
-        (val.startsWith("'") && val.endsWith("'"))
-      ) {
-        val = val.slice(1, -1);
+  const candidatePaths = [
+    path.join(__dirname, '.env'),
+    path.join(__dirname, '..', '.env'),
+    path.join(process.cwd(), '.env'),
+  ];
+  for (const envPath of candidatePaths) {
+    try {
+      if (!fs.existsSync(envPath)) continue;
+      const lines = fs.readFileSync(envPath, 'utf8').split(/\r?\n/);
+      for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (!line || line.startsWith('#')) continue;
+        const eqIdx = line.indexOf('=');
+        if (eqIdx <= 0) continue;
+        const key = line.slice(0, eqIdx).trim().replace(/^export\s+/i, '');
+        let val = line.slice(eqIdx + 1).trim();
+        if (
+          (val.startsWith('"') && val.endsWith('"')) ||
+          (val.startsWith("'") && val.endsWith("'"))
+        ) {
+          val = val.slice(1, -1).trim();
+        }
+        if (key && (!process.env[key] || !String(process.env[key]).trim())) {
+          process.env[key] = val;
+        }
       }
-      if (key && !process.env[key]) {
-        process.env[key] = val;
-      }
-    }
-  } catch (_) {}
+    } catch (_) {}
+  }
 })();
 
 const { WebSocketServer, WebSocket } = require('ws');
@@ -6538,52 +6544,59 @@ app.post('/api/verify-image', express.json({ limit: '6mb' }), async (req, res) =
     }
 
     // 4. Call gemini-2.5-flash with strict fail-closed moderation prompt
+    // Supports BOTH Google AI Studio keys (AIza...) and Vertex AI Express Mode keys (AQ....)
+    const isVertexExpressKey = geminiApiKey.startsWith('AQ.');
+    const geminiEndpoint = isVertexExpressKey
+      ? `https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(geminiApiKey)}`
+      : 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent';
+    const geminiHeaders = isVertexExpressKey
+      ? { 'Content-Type': 'application/json' }
+      : { 'Content-Type': 'application/json', 'x-goog-api-key': geminiApiKey };
+
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 20_000);
     let geminiResp;
     let geminiJson;
     try {
-      geminiResp = await fetch(
-        'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent',
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'x-goog-api-key': geminiApiKey,
-          },
-          body: JSON.stringify({
-            contents: [
-              {
-                role: 'user',
-                parts: [
-                  { text: VERIFY_IMAGE_PROMPT },
-                  {
-                    inline_data: {
-                      mime_type: mimeType,
-                      data: cleanBase64,
-                    },
+      geminiResp = await fetch(geminiEndpoint, {
+        method: 'POST',
+        headers: geminiHeaders,
+        body: JSON.stringify({
+          contents: [
+            {
+              role: 'user',
+              parts: [
+                { text: VERIFY_IMAGE_PROMPT },
+                {
+                  inlineData: {
+                    mimeType,
+                    data: cleanBase64,
                   },
-                ],
-              },
-            ],
-            generationConfig: {
-              temperature: 0,
-              maxOutputTokens: 32,
-              thinkingConfig: {
-                thinkingBudget: 0,
-              },
+                },
+              ],
             },
-          }),
-          signal: controller.signal,
-        }
-      );
+          ],
+          generationConfig: {
+            temperature: 0,
+            maxOutputTokens: 32,
+            thinkingConfig: {
+              thinkingBudget: 0,
+            },
+          },
+        }),
+        signal: controller.signal,
+      });
       geminiJson = await geminiResp.json().catch(() => null);
     } finally {
       clearTimeout(timeoutId);
     }
 
     if (!geminiResp || !geminiResp.ok || !geminiJson) {
-      console.warn('[VerifyImage] Gemini API non-OK response:', geminiResp?.status);
+      console.warn(
+        '[VerifyImage] Gemini API non-OK response:',
+        geminiResp?.status,
+        geminiJson?.error?.message || ''
+      );
       return res.json({
         approved: false,
         verdict: 'UNSAFE',
