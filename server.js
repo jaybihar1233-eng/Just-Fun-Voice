@@ -4010,7 +4010,431 @@ const RESTRICTION_DURATION_MS = RESTRICTION_DEFAULT_HOURS * 60 * 60 * 1000;
 const userRestrictions = new Map(); // userId -> { restrictedUntilMs, reason, evidence, appliedBy, appliedAtMs }
 const userRecentActivityLog = new Map(); // userId -> Array<{ kind, text, roomId, ts }>
 const userLastMicSpokeAt = new Map(); // userId -> tsMs
+const userRecentVoiceFrames = new Map(); // userId -> Array<{ ts, buf }> (volatile RAM-only rolling 12s buffer, ZERO DB writes)
 const reportDedupeMap = new Map(); // "reporterId:targetUserId" -> tsMs
+const REPORT_COOLDOWN_MS = 60 * 1000; // 60s cooldown per reporter->target pair to stop spam while allowing real re-reports
+const VOICE_BUFFER_WINDOW_MS = 30 * 1000; // Keep recent voice frames for up to 30s in volatile RAM
+const VOICE_BUFFER_MAX_FRAMES = 550; // ~11-12 seconds @ 20ms/frame
+const VOICE_BUFFER_MAX_SPEAKERS = 60;
+
+function recordUserVoiceFrame(userId, audioBuf) {
+  const uid = String(userId || '').trim();
+  if (!uid || !Buffer.isBuffer(audioBuf) || audioBuf.length < 8) return;
+  // Only cache valid BFP8 (0xAF) or PCM16 (0xAE) voice frames
+  const magic = audioBuf[0];
+  if (magic !== 0xaf && magic !== 0xae) return;
+  const now = Date.now();
+  let list = userRecentVoiceFrames.get(uid);
+  if (!list) {
+    if (userRecentVoiceFrames.size >= VOICE_BUFFER_MAX_SPEAKERS) {
+      let oldestUid = null;
+      let oldestTs = Infinity;
+      for (const [k, arr] of userRecentVoiceFrames.entries()) {
+        const lastTs = arr.length > 0 ? arr[arr.length - 1].ts : 0;
+        if (lastTs < oldestTs) {
+          oldestTs = lastTs;
+          oldestUid = k;
+        }
+      }
+      if (oldestUid) userRecentVoiceFrames.delete(oldestUid);
+    }
+    list = [];
+    userRecentVoiceFrames.set(uid, list);
+  }
+  // Copy compact audio slice so parent WebSocket buffer can be GC'd
+  list.push({ ts: now, buf: Buffer.from(audioBuf) });
+  const cutoff = now - VOICE_BUFFER_WINDOW_MS;
+  while (list.length > VOICE_BUFFER_MAX_FRAMES || (list.length > 0 && list[0].ts < cutoff)) {
+    list.shift();
+  }
+}
+
+function decodeJustFunPacketToPcm16(packet) {
+  if (!Buffer.isBuffer(packet) || packet.length <= 6) return null;
+  const magic = packet[0];
+  const rateTag = packet[1];
+  const sampleRate = rateTag === 0x24 ? 24000 : 16000;
+  if (magic === 0xae) {
+    const pcmLen = (packet.length - 6) & ~1;
+    if (pcmLen <= 0) return null;
+    const samples = new Int16Array(pcmLen / 2);
+    for (let i = 0; i < samples.length; i += 1) {
+      samples[i] = packet.readInt16LE(6 + i * 2);
+    }
+    return { samples, sampleRate };
+  }
+  if (magic === 0xaf) {
+    const BFP8_BLOCK = 16;
+    let idx = 6;
+    let totalSamples = 0;
+    while (idx < packet.length) {
+      idx += 1; // step byte
+      const avail = packet.length - idx;
+      if (avail <= 0) break;
+      const count = Math.min(BFP8_BLOCK, avail);
+      totalSamples += count;
+      idx += count;
+    }
+    if (totalSamples <= 0) return null;
+    const samples = new Int16Array(totalSamples);
+    let inIdx = 6;
+    let outIdx = 0;
+    while (inIdx < packet.length && outIdx < totalSamples) {
+      const step = Math.max(1, packet[inIdx++]);
+      const avail = packet.length - inIdx;
+      if (avail <= 0) break;
+      const count = Math.min(BFP8_BLOCK, avail);
+      for (let i = 0; i < count && outIdx < totalSamples; i += 1) {
+        const rawByte = packet[inIdx++];
+        const q = rawByte > 127 ? rawByte - 256 : rawByte;
+        let s = q * step;
+        if (s > 32767) s = 32767;
+        else if (s < -32768) s = -32768;
+        samples[outIdx++] = s;
+      }
+    }
+    return { samples, sampleRate };
+  }
+  return null;
+}
+
+function buildRecentVoiceWavForUser(userId) {
+  const uid = String(userId || '').trim();
+  if (!uid) return null;
+  const now = Date.now();
+  const cutoff = now - VOICE_BUFFER_WINDOW_MS;
+  const frames = (userRecentVoiceFrames.get(uid) || []).filter((f) => f.ts >= cutoff);
+  if (frames.length < 15) return null; // Less than ~0.3s of audio
+
+  const targetRate = 16000;
+  const maxOutSamples = targetRate * 12; // Cap at 12 seconds (~384 KB WAV)
+  const chunks = [];
+  let totalOutSamples = 0;
+
+  for (let i = frames.length - 1; i >= 0 && totalOutSamples < maxOutSamples; i -= 1) {
+    const decoded = decodeJustFunPacketToPcm16(frames[i].buf);
+    if (!decoded || decoded.samples.length === 0) continue;
+    let outArr;
+    if (decoded.sampleRate === targetRate) {
+      outArr = decoded.samples;
+    } else {
+      // Clean linear resample from 24kHz -> 16kHz
+      const ratio = decoded.sampleRate / targetRate;
+      const outLen = Math.max(1, Math.floor(decoded.samples.length / ratio));
+      outArr = new Int16Array(outLen);
+      for (let j = 0; j < outLen; j += 1) {
+        const srcPos = j * ratio;
+        const idx0 = Math.floor(srcPos);
+        const idx1 = Math.min(decoded.samples.length - 1, idx0 + 1);
+        const frac = srcPos - idx0;
+        outArr[j] = Math.round(decoded.samples[idx0] * (1 - frac) + decoded.samples[idx1] * frac);
+      }
+    }
+    chunks.push(outArr);
+    totalOutSamples += outArr.length;
+  }
+
+  if (totalOutSamples < targetRate * 0.6) return null; // Need at least 0.6s of voice
+  chunks.reverse();
+
+  const dataByteLen = totalOutSamples * 2;
+  const wav = Buffer.alloc(44 + dataByteLen);
+  wav.write('RIFF', 0, 'ascii');
+  wav.writeUInt32LE(36 + dataByteLen, 4);
+  wav.write('WAVE', 8, 'ascii');
+  wav.write('fmt ', 12, 'ascii');
+  wav.writeUInt32LE(16, 16); // PCM fmt chunk size
+  wav.writeUInt16LE(1, 20); // PCM format
+  wav.writeUInt16LE(1, 22); // Mono
+  wav.writeUInt32LE(targetRate, 24);
+  wav.writeUInt32LE(targetRate * 2, 28); // Byte rate
+  wav.writeUInt16LE(2, 32); // Block align
+  wav.writeUInt16LE(16, 34); // Bits per sample
+  wav.write('data', 36, 'ascii');
+  wav.writeUInt32LE(dataByteLen, 40);
+
+  let offset = 44;
+  for (const ch of chunks) {
+    for (let i = 0; i < ch.length; i += 1) {
+      wav.writeInt16LE(ch[i], offset);
+      offset += 2;
+    }
+  }
+
+  return {
+    wavBase64: wav.toString('base64'),
+    durationSec: Number((totalOutSamples / targetRate).toFixed(1)),
+  };
+}
+
+function normalizePunishmentCategory(rawCategory, fallbackReason = '') {
+  const txt = `${rawCategory || ''} ${fallbackReason || ''}`.toLowerCase();
+  if (txt.includes('sexual') || txt.includes('nude') || txt.includes('porn') || txt.includes('vulgar')) return 'Sexual Content';
+  if (txt.includes('threat') || txt.includes('violence') || txt.includes('kill') || txt.includes('self-harm')) return 'Threats';
+  if (txt.includes('hate') || txt.includes('racist') || txt.includes('religion')) return 'Hate Speech';
+  if (txt.includes('harass') || txt.includes('bully') || txt.includes('stalk')) return 'Harassment';
+  if (txt.includes('spam') || txt.includes('scam') || txt.includes('promo') || txt.includes('other_app') || txt.includes('whatsapp')) return 'Spam';
+  return 'Abuse';
+}
+
+async function verifyReportWithGeminiAI({
+  targetUserId,
+  reporterId,
+  targetRoomId,
+  reason,
+  details,
+  clientEvidenceMessages = [],
+}) {
+  const uid = String(targetUserId || '').trim();
+  const now = Date.now();
+  const recentCutoff = now - 30 * 60 * 1000; // Last 30 mins of messages
+  const blockedCutoff = now - RESTRICTION_DURATION_MS; // Last 24h for already-blocked violations
+
+  const activity = userRecentActivityLog.get(uid) || [];
+  const evidenceLines = [];
+  const seenLineSet = new Set();
+  const addLine = (tag, text) => {
+    const clean = String(text || '').replace(/\s+/g, ' ').trim().slice(0, 220);
+    if (!clean || clean === '[Chat Photo]') return;
+    const key = `${tag}:${clean.toLowerCase()}`;
+    if (seenLineSet.has(key)) return;
+    seenLineSet.add(key);
+    evidenceLines.push(`[${tag}] ${clean}`);
+  };
+
+  for (const e of activity) {
+    if (e.kind === 'BLOCKED_VIOLATION' && e.ts >= blockedCutoff) {
+      addLine('BLOCKED_ATTEMPT', e.text);
+    } else if ((e.kind === 'ROOM_CHAT' || e.kind === 'DM') && e.ts >= recentCutoff) {
+      addLine(e.kind, e.text);
+    }
+  }
+
+  // Also include recent DMs sent by target user to reporter
+  if (reporterId && uid) {
+    const thread = dmThreads.get(getThreadKey(reporterId, uid)) || [];
+    for (let i = Math.max(0, thread.length - 12); i < thread.length; i += 1) {
+      const dm = thread[i];
+      if (dm && String(dm.senderId || '') === uid && Number(dm.createdAtMs || 0) >= recentCutoff && dm.text) {
+        addLine('DM', dm.text);
+      }
+    }
+  }
+
+  // Include recent room chat messages sent by client (strictly tagged as client-submitted context, capped to 8 lines)
+  if (Array.isArray(clientEvidenceMessages)) {
+    for (const rawMsg of clientEvidenceMessages.slice(-8)) {
+      const clean = String(rawMsg || '').trim();
+      if (clean && !clean.startsWith('[CHAT_IMAGE_B64:')) {
+        addLine('RECENT_ROOM_CHAT', clean);
+      }
+    }
+  }
+
+  // Include target user's nickname & bio
+  const targetUser = users.get(uid);
+  const nickname = String(targetUser?.nickname || '').trim();
+  const bio = String(targetUser?.bio || '').trim();
+  if (nickname) addLine('NICKNAME', nickname);
+  if (bio && bio !== 'Welcome to JustFun') addLine('BIO', bio);
+
+  // Extract recent live mic audio clip (RAM-only, up to 12 seconds)
+  const voiceClip = buildRecentVoiceWavForUser(uid);
+
+  // Deterministic fast-path check first (never requires waiting on network if server already caught explicit blocked abuse)
+  const deterministic = verifyReportEvidence(uid, targetRoomId, reason, details);
+
+  // If there is literally zero chat/DM/profile/audio evidence at all, never waste an AI call or ban an innocent user!
+  const hasMeaningfulEvidence =
+    evidenceLines.some((l) => !l.startsWith('[NICKNAME]')) ||
+    Boolean(voiceClip) ||
+    deterministic.verified;
+  if (!hasMeaningfulEvidence) {
+    return {
+      verified: false,
+      aiChecked: false,
+      category: normalizePunishmentCategory(reason),
+      likelyFakeMic: deterministic.likelyFakeMic,
+      summary: deterministic.summary,
+    };
+  }
+
+  const geminiApiKey = String(
+    process.env.GEMINI_API_KEY ||
+    process.env.GOOGLE_API_KEY ||
+    process.env.GOOGLE_GEMINI_API_KEY ||
+    ''
+  ).trim();
+
+  if (!geminiApiKey) {
+    // Fallback cleanly to deterministic check when API key is absent
+    return {
+      verified: deterministic.verified,
+      aiChecked: false,
+      category: normalizePunishmentCategory(reason),
+      likelyFakeMic: deterministic.likelyFakeMic,
+      summary: deterministic.summary,
+    };
+  }
+
+  const promptText = [
+    'You are an impartial, strict voice-chat moderation AI for the JustFun social voice app (mostly Hindi, Hinglish, Urdu, English, and Indian regional language users).',
+    'A user submitted a report. Your job is to inspect ONLY the actual evidence below (recent messages, profile text, and optional live voice audio clip from the reported user) and decide if the reported user GENUINELY committed abuse or a severe violation.',
+    '',
+    'VIOLATION criteria (return verdict = "VIOLATION" ONLY if clear proof exists in the evidence):',
+    '- Abusive language / gali-galoj / profanity / slurs / swearing in Hindi, Hinglish, Urdu, English, or regional languages (e.g., MC, BC, BKL, madarchod, bhenchod, chutiya, bhosdike, gandu, randi, harami, fuck, bitch, etc., including creative spellings or spoken abuse in audio).',
+    '- Sexual harassment, vulgar sexual remarks, or asking for nudes.',
+    '- Violent threats, self-harm encouragement, or severe hate speech.',
+    '- Targeted harassment / bullying or spam/poaching links (WhatsApp/Telegram/Instagram phone numbers/links).',
+    '',
+    'FALSE REPORT PROTECTION (CRITICAL):',
+    '- The reporter\'s claim/reason alone is NOT proof.',
+    '- Normal friendly conversation, joking without slurs, silence, background music, unclear noise, or innocent nicknames MUST return verdict = "CLEAN".',
+    '- Never punish an innocent user when unsure.',
+    '',
+    `Reporter selected reason: ${String(reason || 'Abuse').slice(0, 80)}`,
+    details ? `Reporter note: ${String(details).slice(0, 180)}` : '',
+    '',
+    'ACTUAL EVIDENCE FROM REPORTED USER:',
+    evidenceLines.length > 0 ? evidenceLines.slice(-18).join('\n') : '(No recent text messages)',
+    voiceClip ? `\n[VOICE AUDIO ATTACHED: ${voiceClip.durationSec}s of reported user's recent live mic speech — listen carefully for spoken Hindi/Hinglish/English gali-galoj or harassment]` : '',
+    '',
+    'Reply ONLY with valid JSON (no markdown, no code fences):',
+    '{"verdict":"VIOLATION" or "CLEAN","category":"Abuse" or "Harassment" or "Hate Speech" or "Sexual Content" or "Threats" or "Spam","confidence":0.0 to 1.0,"summary":"short 1-sentence factual reason"}',
+  ].filter(Boolean).join('\n');
+
+  const parts = [{ text: promptText }];
+  if (voiceClip && voiceClip.wavBase64) {
+    parts.push({
+      inlineData: {
+        mimeType: 'audio/wav',
+        data: voiceClip.wavBase64,
+      },
+    });
+  }
+
+  const isVertexExpressKey = geminiApiKey.startsWith('AQ.');
+  const geminiEndpoint = isVertexExpressKey
+    ? `https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(geminiApiKey)}`
+    : 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent';
+  const geminiHeaders = isVertexExpressKey
+    ? { 'Content-Type': 'application/json' }
+    : { 'Content-Type': 'application/json', 'x-goog-api-key': geminiApiKey };
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 18_000);
+  try {
+    const resp = await fetch(geminiEndpoint, {
+      method: 'POST',
+      headers: geminiHeaders,
+      body: JSON.stringify({
+        contents: [{ role: 'user', parts }],
+        generationConfig: {
+          temperature: 0,
+          maxOutputTokens: 180,
+          thinkingConfig: { thinkingBudget: 0 },
+        },
+      }),
+      signal: controller.signal,
+    });
+    const json = await resp.json().catch(() => null);
+    if (!resp.ok || !json) {
+      console.warn('[AIReport] Gemini non-OK:', resp.status, json?.error?.message || '');
+      return {
+        verified: deterministic.verified,
+        aiChecked: false,
+        category: normalizePunishmentCategory(reason),
+        likelyFakeMic: deterministic.likelyFakeMic,
+        summary: deterministic.summary,
+      };
+    }
+
+    // If Gemini's own safety filter blocked the prompt/response due to extreme profanity/harassment in the evidence -> VIOLATION!
+    const blockReason = String(json?.promptFeedback?.blockReason || '').toUpperCase();
+    const firstCandidate = Array.isArray(json.candidates) ? json.candidates[0] : null;
+    const finishReason = String(firstCandidate?.finishReason || '').toUpperCase();
+    if (
+      blockReason === 'SAFETY' ||
+      finishReason === 'SAFETY' ||
+      finishReason === 'PROHIBITED_CONTENT'
+    ) {
+      return {
+        verified: true,
+        aiChecked: true,
+        category: normalizePunishmentCategory(reason, 'Abuse'),
+        likelyFakeMic: false,
+        summary: `AI Safety confirmed severe violation (${voiceClip ? 'Voice/Text' : 'Text'} evidence).`,
+      };
+    }
+
+    const rawOut = (firstCandidate?.content?.parts || [])
+      .map((p) => (typeof p?.text === 'string' ? p.text : ''))
+      .join(' ')
+      .trim();
+
+    let parsed = null;
+    try {
+      const jsonMatch = rawOut.match(/\{[\s\S]*\}/);
+      if (jsonMatch) parsed = JSON.parse(jsonMatch[0]);
+    } catch (_) {
+      parsed = null;
+    }
+
+    if (parsed && typeof parsed === 'object') {
+      const verdict = String(parsed.verdict || '').trim().toUpperCase();
+      const confidence = Number(parsed.confidence ?? 0.85);
+      const category = normalizePunishmentCategory(parsed.category, reason);
+      const summary = String(parsed.summary || '').trim().slice(0, 200);
+      const isConfirmed = verdict === 'VIOLATION' && confidence >= 0.7;
+      if (isConfirmed) {
+        return {
+          verified: true,
+          aiChecked: true,
+          category,
+          likelyFakeMic: false,
+          summary: `AI Verified (${category}, ${Math.round(confidence * 100)}%): ${summary || 'Abusive content confirmed'}`,
+        };
+      }
+      // If Gemini says CLEAN, only override if server itself literally caught a blocked profanity attempt in logs
+      if (deterministic.verified) {
+        return {
+          verified: true,
+          aiChecked: true,
+          category: normalizePunishmentCategory(reason),
+          likelyFakeMic: false,
+          summary: deterministic.summary,
+        };
+      }
+      return {
+        verified: false,
+        aiChecked: true,
+        category,
+        likelyFakeMic: false,
+        summary: `AI Reviewed (Clean): ${summary || 'No confirmed abuse found in evidence'}`,
+      };
+    }
+
+    // Could not parse JSON -> fall back safely to deterministic proof
+    return {
+      verified: deterministic.verified,
+      aiChecked: true,
+      category: normalizePunishmentCategory(reason),
+      likelyFakeMic: deterministic.likelyFakeMic,
+      summary: deterministic.summary,
+    };
+  } catch (err) {
+    console.warn('[AIReport] Gemini error:', err?.message || err);
+    return {
+      verified: deterministic.verified,
+      aiChecked: false,
+      category: normalizePunishmentCategory(reason),
+      likelyFakeMic: deterministic.likelyFakeMic,
+      summary: deterministic.summary,
+    };
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
 
 const SERVER_PROFANITY_WORDS = new Set([
   'mc', 'bc', 'bkl', 'mkc', 'bsdk', 'bhsdk', 'tmkc', 'fk', 'fuk', 'fck',
@@ -4162,8 +4586,10 @@ function sendRestrictedActionDenied(ws, userId, actionName = 'Action') {
     action: actionName,
     restrictedUntilMs: st.restrictedUntilMs,
     remainingMs: st.remainingMs,
+    serverNowMs: Date.now(),
     reason: st.reason,
-    message: `🔒 Aapki ID 24h ke liye restricted hai (${rem} baaki). Abhi aap sirf chat room dekh sakte hain aur Greedy Baby game khel sakte hain!`,
+    showPopup: true,
+    message: `Your ID(${String(userId || '')}) got restricted due to ${st.reason || 'Abuse'}. Will unrestrict after ${rem}.`,
   });
 }
 
@@ -4196,18 +4622,18 @@ function forceStandUpRestrictedUser(uid) {
   }
 }
 
-function apply24HourRestriction(targetUserId, reason, evidence = '', appliedBy = 'AUTO_VERIFIED', hours = RESTRICTION_DEFAULT_HOURS) {
+function apply24HourRestriction(targetUserId, reason, evidence = '', appliedBy = 'AI_VERIFIED', hours = RESTRICTION_DEFAULT_HOURS) {
   const uid = String(targetUserId || '').trim();
   if (!uid) return null;
   const now = Date.now();
   const durationMs = Math.max(1, Number(hours || RESTRICTION_DEFAULT_HOURS)) * 60 * 60 * 1000;
   const restrictedUntilMs = now + durationMs;
-  const cleanReason = String(reason || 'Verified policy violation (Gali-galoch / Harassment)').trim();
+  const cleanReason = normalizePunishmentCategory(reason, reason);
   userRestrictions.set(uid, {
     restrictedUntilMs,
     reason: cleanReason,
-    evidence: String(evidence || '').slice(0, 200),
-    appliedBy: String(appliedBy || 'AUTO_VERIFIED'),
+    evidence: String(evidence || '').slice(0, 220),
+    appliedBy: String(appliedBy || 'AI_VERIFIED'),
     appliedAtMs: now,
   });
   const u = users.get(uid);
@@ -4223,13 +4649,15 @@ function apply24HourRestriction(targetUserId, reason, evidence = '', appliedBy =
     isRestricted: true,
     restrictedUntilMs,
     remainingMs: durationMs,
+    serverNowMs: now,
     reason: cleanReason,
     appliedBy,
+    showPopup: true,
   });
   pushSystemNotificationToUser(
     uid,
-    '🔒 24-Hour Account Restriction',
-    `Verified violation (${cleanReason}). Agle ${Math.round(durationMs / 3600000)} ghante tak aap chat room mein jaa sakte hain aur sirf Greedy Baby game khel sakte hain (Mic, Chat, DM aur baaki actions band rahenge). 24h baad apne aap unlock ho jayega.`,
+    'Punishment — 24h ID Restriction',
+    `Your ID(${uid}) got restricted due to ${cleanReason}. Will unrestrict after ${Math.round(durationMs / 3600000)} hour(s) 0 minute(s). Mic, Room Chat, Photos, and DM are disabled until the restriction ends.`,
     'OK'
   );
   return { userId: uid, restrictedUntilMs, reason: cleanReason };
@@ -4526,16 +4954,45 @@ const EMBEDDED_ADMIN_HTML = `<!DOCTYPE html>
         <div class="stat-card"><div class="stat-label">Live Voice Rooms</div><div class="stat-val" id="stRooms">0</div></div>
         <div class="stat-card"><div class="stat-label">API Gifts Count</div><div class="stat-val" id="stGifts">0</div></div>
         <div class="stat-card"><div class="stat-label">Banned IDs / Devices</div><div class="stat-val" id="stBanned">0 / 0</div></div>
+        <div class="stat-card"><div class="stat-label">24h Restricted IDs</div><div class="stat-val" id="stRestricted" style="color:#ffd166;">0</div></div>
         <div class="stat-card"><div class="stat-label">Unfollowed DM Limit</div><div class="stat-val" id="stDmLimit">5</div></div>
       </div>
 
       <section class="panel" id="panel-users">
         <div class="card">
-          <h3>🚫 Quick Ban / Unban User ID or Hardware Phone Device</h3>
+          <h3>🔒 Manual 24-Hour ID Ban / Unban (Punishment Popup Mode)</h3>
+          <div style="font-size:12px; color:var(--muted); margin-bottom:10px;">
+            24h ID Ban lagane par user ko turant Punishment popup aayega — mic seat, room chat, photo aur personal DM 24 ghante tak band ho jayega. Unban karte hi turant unlock ho jayega!
+          </div>
+          <div class="form-grid">
+            <input id="restrictUserId" placeholder="8-Digit User ID (e.g. 12345678)" />
+            <select id="restrictReason">
+              <option value="Abuse" selected>Reason: Abuse</option>
+              <option value="Harassment">Reason: Harassment</option>
+              <option value="Hate Speech">Reason: Hate Speech</option>
+              <option value="Sexual Content">Reason: Sexual Content</option>
+              <option value="Threats">Reason: Threats</option>
+              <option value="Spam">Reason: Spam</option>
+            </select>
+            <select id="restrictHours">
+              <option value="24" selected>Duration: 24 Hours</option>
+              <option value="1">Duration: 1 Hour</option>
+              <option value="6">Duration: 6 Hours</option>
+              <option value="12">Duration: 12 Hours</option>
+              <option value="48">Duration: 48 Hours</option>
+              <option value="72">Duration: 72 Hours</option>
+            </select>
+            <button class="warn" onclick="manualRestrictUser(true)">🔒 24h ID Ban</button>
+            <button class="secondary" onclick="manualRestrictUser(false)">🔓 24h ID Unban</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>🚫 Quick Permanent Ban / Unban User ID or Hardware Phone Device</h3>
           <div class="form-grid">
             <input id="banUserId" placeholder="8-Digit User ID (e.g. 12345678)" />
             <input id="banReason" placeholder="Ban Reason (e.g. Fraud / Abuse)" value="Violated community rules" />
-            <button class="danger" onclick="banUser(true)">🚫 Ban User ID</button>
+            <button class="danger" onclick="banUser(true)">🚫 Perm Ban ID</button>
             <button class="secondary" onclick="banUser(false)">✅ Unban User ID</button>
           </div>
           <div class="form-grid">
@@ -4996,6 +5453,8 @@ const EMBEDDED_ADMIN_HTML = `<!DOCTYPE html>
         document.getElementById('stRooms').textContent = d.stats.liveRoomsCount;
         document.getElementById('stGifts').textContent = d.gifts.length;
         document.getElementById('stBanned').textContent = d.stats.bannedUsersCount + ' / ' + d.stats.bannedDevicesCount;
+        const stRestrEl = document.getElementById('stRestricted');
+        if (stRestrEl) stRestrEl.textContent = String(d.stats.restrictedUsersCount || 0);
         document.getElementById('stDmLimit').textContent = d.rules.maxUnfollowedDmMessages;
 
         document.getElementById('ruleDmLimit').value = d.rules.maxUnfollowedDmMessages;
@@ -5139,15 +5598,20 @@ const EMBEDDED_ADMIN_HTML = `<!DOCTYPE html>
         ];
         document.getElementById('reportsTableBody').innerHTML = repRows.map(r => {
           const proofBadge = r.type === 'REPORT'
-            ? (r.proofStatus === 'VERIFIED_PROOF'
-              ? '<span class="badge ok">✅ VERIFIED PROOF (24H AUTO)</span>'
-              : (r.proofStatus === 'LIKELY_FAKE_MIC'
-                ? '<span class="badge">⚠️ LIKELY FAKE</span>'
-                : (r.status === 'DISMISSED' ? '<span class="badge">DISMISSED</span>' : '<span class="badge warn" style="background:#3d2f12;color:#ffd166;">🔍 NEEDS REVIEW</span>')))
+            ? (r.proofStatus === 'AI_VERIFIED_24H'
+              ? '<span class="badge ok">🤖 AI VERIFIED (24H BAN)</span>'
+              : (r.proofStatus === 'VERIFIED_PROOF'
+                ? '<span class="badge ok">✅ VERIFIED PROOF (24H BAN)</span>'
+                : (r.proofStatus === 'AI_CLEAN'
+                  ? '<span class="badge">🤖 AI CLEAN (NO BAN)</span>'
+                  : (r.proofStatus === 'LIKELY_FAKE_MIC'
+                    ? '<span class="badge">⚠️ LIKELY FAKE</span>'
+                    : (r.status === 'DISMISSED' ? '<span class="badge">DISMISSED</span>' : '<span class="badge warn" style="background:#3d2f12;color:#ffd166;">🔍 NEEDS REVIEW</span>')))))
             : '<span class="badge ok">FEEDBACK</span>';
           const actionsHtml = (r.type === 'REPORT' && r.targetUserId)
             ? '<div style="display:flex;gap:4px;flex-wrap:wrap;">' +
-                '<button class="warn" style="padding:4px 7px;font-size:11px;" onclick="handleReportAction(\\'' + r.id + '\\', \\'RESTRICT_24H\\')">🔒 24h Lock</button>' +
+                '<button class="warn" style="padding:4px 7px;font-size:11px;" onclick="handleReportAction(\\'' + r.id + '\\', \\'RESTRICT_24H\\')">🔒 24h Ban</button>' +
+                '<button class="secondary" style="padding:4px 7px;font-size:11px;" onclick="quickToggleRestrict(\\'' + r.targetUserId + '\\', false)">🔓 24h Unban</button>' +
                 '<button class="secondary" style="padding:4px 7px;font-size:11px;" onclick="handleReportAction(\\'' + r.id + '\\', \\'DISMISS\\')">❌ Dismiss</button>' +
                 '<button class="danger" style="padding:4px 7px;font-size:11px;" onclick="quickToggleBan(\\'' + r.targetUserId + '\\', true)">🚫 Perm Ban</button>' +
               '</div>'
@@ -5184,10 +5648,11 @@ const EMBEDDED_ADMIN_HTML = `<!DOCTYPE html>
       const list = window._loadedUsers || [];
       uBody.innerHTML = list.map(u => {
         const isRestr = Boolean(u.isRestricted && Number(u.restrictedUntilMs || 0) > Date.now());
+        const restrLabel = (u.restrictionReason || 'Abuse');
         const statusHtml = u.isBanned
-          ? '<span class="badge ban">BANNED</span>'
+          ? '<span class="badge ban">PERM BANNED</span>'
           : (isRestr
-            ? '<span class="badge warn" style="background:#3d2f12;color:#ffd166;">🔒 24H LOCK (' + fmtRem24h(u.restrictedUntilMs) + ')</span>'
+            ? '<span class="badge warn" style="background:#3d2f12;color:#ffd166;">🔒 24H BAN • ' + restrLabel + ' (' + fmtRem24h(u.restrictedUntilMs) + ')</span>'
             : (u.isOnline ? '<span class="badge ok">ONLINE</span>' : '<span class="badge">OFFLINE</span>'));
         return '<tr>' +
           '<td><b>' + u.userId + '</b></td>' +
@@ -5197,8 +5662,8 @@ const EMBEDDED_ADMIN_HTML = `<!DOCTYPE html>
           '<td>🪙 ' + Number(u.coins || 0).toLocaleString() + ' / 💎 ' + Number(u.diamonds || 0).toLocaleString() + '</td>' +
           '<td style="font-size:11px; color:var(--muted); max-width:180px; word-break:break-all;">' + ((u.deviceKeys || []).join(', ') || '-') + '</td>' +
           '<td style="display:flex; gap:4px; flex-wrap:wrap;">' +
-            '<button class="' + (isRestr ? 'secondary' : 'warn') + '" style="padding:5px 8px; font-size:11px;" onclick="quickToggleRestrict(\\'' + u.userId + '\\', ' + (!isRestr) + ')">' + (isRestr ? '🔓 Unlock' : '🔒 24h Lock') + '</button>' +
-            '<button class="' + (u.isBanned ? 'secondary' : 'danger') + '" style="padding:5px 8px; font-size:11px;" onclick="quickToggleBan(\\'' + u.userId + '\\', ' + (!u.isBanned) + ')">' + (u.isBanned ? 'Unban' : 'Ban') + '</button>' +
+            '<button class="' + (isRestr ? 'secondary' : 'warn') + '" style="padding:5px 8px; font-size:11px;" onclick="quickToggleRestrict(\\'' + u.userId + '\\', ' + (!isRestr) + ')">' + (isRestr ? '🔓 24h Unban' : '🔒 24h Ban') + '</button>' +
+            '<button class="' + (u.isBanned ? 'secondary' : 'danger') + '" style="padding:5px 8px; font-size:11px;" onclick="quickToggleBan(\\'' + u.userId + '\\', ' + (!u.isBanned) + ')">' + (u.isBanned ? 'Unban' : 'Perm Ban') + '</button>' +
             '<button style="padding:5px 8px; font-size:11px; background:#19cc9d; color:#062119;" onclick="prefillWallet(\\'' + u.userId + '\\', \\'ADD\\')">➕ Coins</button>' +
             '<button class="danger" style="padding:5px 8px; font-size:11px;" onclick="prefillWallet(\\'' + u.userId + '\\', \\'DEDUCT\\')">➖ Coins</button>' +
             '<button class="warn" style="padding:5px 8px; font-size:11px;" onclick="prefillWallet(\\'' + u.userId + '\\', \\'SET\\')">🎯 Set</button>' +
@@ -5279,15 +5744,34 @@ const EMBEDDED_ADMIN_HTML = `<!DOCTYPE html>
       await banUser(ban);
     }
 
+    async function manualRestrictUser(restrict) {
+      try {
+        const userId = (document.getElementById('restrictUserId')?.value || '').trim();
+        if (!userId) { showToast('Enter an 8-Digit User ID first!', true); return; }
+        const reason = (document.getElementById('restrictReason')?.value || 'Abuse').trim();
+        const hours = Math.max(1, Number(document.getElementById('restrictHours')?.value || 24));
+        await api('/api/admin/users/restrict', 'POST', {
+          userId,
+          restrict: Boolean(restrict),
+          hours,
+          reason: restrict ? reason : ''
+        });
+        showToast(restrict ? ('ID(' + userId + ') restricted for ' + hours + 'h (' + reason + ')!') : ('ID(' + userId + ') 24h restriction UNBANNED!'));
+        loadAll();
+      } catch (e) { showToast(e.message, true); }
+    }
+
     async function quickToggleRestrict(uid, restrict) {
       try {
+        const reason = (document.getElementById('restrictReason')?.value || 'Abuse').trim();
+        const hours = Math.max(1, Number(document.getElementById('restrictHours')?.value || 24));
         await api('/api/admin/users/restrict', 'POST', {
           userId: uid,
           restrict: Boolean(restrict),
-          hours: 24,
-          reason: restrict ? '24h Restricted by Admin (Greedy Baby & Room Listen Only)' : ''
+          hours,
+          reason: restrict ? reason : ''
         });
-        showToast(restrict ? 'User ' + uid + ' locked for 24h (Greedy Baby Only)!' : 'User ' + uid + ' UNLOCKED!');
+        showToast(restrict ? ('ID(' + uid + ') restricted for ' + hours + 'h (' + reason + ')!') : ('ID(' + uid + ') 24h restriction UNBANNED!'));
         loadAll();
       } catch (e) { showToast(e.message, true); }
     }
@@ -5965,7 +6449,7 @@ app.post('/api/admin/users/restrict', requireAdminAuth, (req, res) => {
   const userId = String(req.body.userId || '').trim();
   const restrict = Boolean(req.body.restrict);
   const hours = Math.max(1, Math.min(720, Number(req.body.hours || 24)));
-  const reason = String(req.body.reason || '24h Restricted by Admin').trim();
+  const reason = String(req.body.reason || 'Abuse').trim();
   if (!userId) return res.status(400).json({ error: 'userId is required' });
   if (restrict) {
     const applied = apply24HourRestriction(userId, reason, 'Manual Admin Action', 'ADMIN', hours);
@@ -7042,7 +7526,12 @@ wss.on('connection', (ws, req) => {
       if (!isMusicFrame && !shouldForwardVoiceSpeaker(room, voiceUid, volByte, nowBinMs)) {
         return;
       }
-      if (voiceUid) userLastMicSpokeAt.set(voiceUid, nowBinMs);
+      if (voiceUid) {
+        userLastMicSpokeAt.set(voiceUid, nowBinMs);
+        if (!isMusicFrame && volByte >= 3 && p < buf.length) {
+          recordUserVoiceFrame(voiceUid, buf.subarray(p));
+        }
+      }
       let outBuf;
       if (targetCount === 0xff) {
         outBuf = buf;
@@ -7291,7 +7780,9 @@ wss.on('connection', (ws, req) => {
           isRestricted: activeRestr.isRestricted,
           restrictedUntilMs: activeRestr.restrictedUntilMs,
           remainingMs: activeRestr.remainingMs,
+          serverNowMs: Date.now(),
           reason: activeRestr.reason,
+          showPopup: false,
         });
         safeSend(ws, {
           type: 'MEDAL_PROGRESS_SYNC',
@@ -7900,64 +8391,127 @@ wss.on('connection', (ws, req) => {
         const reporterId = String(msg.reporterId || meta.userId || '').trim();
         const targetUserId = String(msg.targetUserId || '').trim();
         const targetRoomId = String(msg.targetRoomId || '').trim();
-        const reason = String(msg.reason || 'Other').trim();
+        const reason = String(msg.reason || 'Abuse').trim();
         const details = String(msg.details || '').trim();
+        const clientEvidenceMessages = Array.isArray(msg.evidenceMessages) ? msg.evidenceMessages.slice(-8) : [];
         const now = Date.now();
 
-        // Deduplicate same reporter -> same target within 24h to stop fake report spam
+        if (targetUserId && targetUserId === reporterId) {
+          safeSend(ws, {
+            type: 'REPORT_ACK',
+            reportId: 'self',
+            verified: false,
+            actionTaken: 'INVALID',
+            message: 'You cannot report your own ID.',
+          });
+          break;
+        }
+
+        // If target is already restricted for 24h, acknowledge immediately without redundant AI calls
+        if (targetUserId && isUserRestricted(targetUserId)) {
+          safeSend(ws, {
+            type: 'REPORT_ACK',
+            reportId: 'already_restricted',
+            verified: true,
+            actionTaken: 'ALREADY_RESTRICTED',
+            message: 'This user ID is already restricted for 24 hours.',
+          });
+          break;
+        }
+
+        // Cooldown per reporter -> target (60s) to stop spam while allowing real re-reports
         const dedupeKey = `${reporterId}:${targetUserId || targetRoomId}`;
         const prevReportAt = Number(reportDedupeMap.get(dedupeKey) || 0);
-        if (reporterId && prevReportAt > 0 && (now - prevReportAt) < RESTRICTION_DURATION_MS) {
+        if (reporterId && prevReportAt > 0 && (now - prevReportAt) < REPORT_COOLDOWN_MS) {
           safeSend(ws, {
             type: 'REPORT_ACK',
             reportId: 'duplicate',
             duplicate: true,
             verified: false,
             actionTaken: 'ALREADY_REPORTED',
+            message: 'Report already submitted recently. Please wait a moment.',
           });
           break;
         }
         if (reporterId) reportDedupeMap.set(dedupeKey, now);
 
-        // Evidence-First Verification: ZERO penalty unless real abuse proof exists!
-        const evidence = targetUserId
-          ? verifyReportEvidence(targetUserId, targetRoomId, reason, details)
-          : { verified: false, likelyFakeMic: false, summary: 'Room report queued for Admin review' };
+        // Async AI Report Verification (Gemini 2.5 Flash — checks Text Chat + DM + Live Mic Audio!)
+        (async () => {
+          try {
+            const evidence = targetUserId
+              ? await verifyReportWithGeminiAI({
+                  targetUserId,
+                  reporterId,
+                  targetRoomId,
+                  reason,
+                  details,
+                  clientEvidenceMessages,
+                })
+              : {
+                  verified: false,
+                  aiChecked: false,
+                  category: normalizePunishmentCategory(reason),
+                  likelyFakeMic: false,
+                  summary: 'Room report queued for Admin review',
+                };
 
-        let status = 'PENDING_REVIEW';
-        let proofStatus = evidence.likelyFakeMic ? 'LIKELY_FAKE_MIC' : 'NEEDS_REVIEW';
-        if (evidence.verified && targetUserId && targetUserId !== reporterId) {
-          apply24HourRestriction(
-            targetUserId,
-            `Verified Report (${reason})`,
-            evidence.summary,
-            'AUTO_VERIFIED',
-            RESTRICTION_DEFAULT_HOURS
-          );
-          status = 'AUTO_RESTRICTED_24H';
-          proofStatus = 'VERIFIED_PROOF';
-        }
+            let status = 'PENDING_REVIEW';
+            let proofStatus = evidence.likelyFakeMic
+              ? 'LIKELY_FAKE_MIC'
+              : evidence.aiChecked
+                ? 'AI_CLEAN'
+                : 'NEEDS_REVIEW';
+            const cleanCategory = normalizePunishmentCategory(evidence.category, reason);
 
-        const record = {
-          id: `rep_${now}_${Math.random().toString(36).slice(2, 6)}`,
-          reporterId,
-          targetUserId,
-          targetRoomId,
-          reason,
-          details,
-          status,
-          proofStatus,
-          proofDetails: evidence.summary,
-          createdAt: now,
-        };
-        reports.push(record);
-        if (reports.length > 500) reports.shift();
-        safeSend(ws, {
-          type: 'REPORT_ACK',
-          reportId: record.id,
-          verified: evidence.verified,
-          actionTaken: evidence.verified ? 'RESTRICTED_24H' : 'QUEUED_FOR_REVIEW',
-        });
+            if (evidence.verified && targetUserId && targetUserId !== reporterId) {
+              // DIRECT 24-HOUR ID RESTRICTION — NO WARNING!
+              apply24HourRestriction(
+                targetUserId,
+                cleanCategory,
+                evidence.summary,
+                evidence.aiChecked ? 'AI_VERIFIED' : 'AUTO_VERIFIED',
+                RESTRICTION_DEFAULT_HOURS
+              );
+              status = 'AUTO_RESTRICTED_24H';
+              proofStatus = evidence.aiChecked ? 'AI_VERIFIED_24H' : 'VERIFIED_PROOF';
+            }
+
+            const record = {
+              id: `rep_${now}_${Math.random().toString(36).slice(2, 6)}`,
+              reporterId,
+              targetUserId,
+              targetRoomId,
+              reason: cleanCategory,
+              details,
+              status,
+              proofStatus,
+              proofDetails: evidence.summary,
+              createdAt: now,
+            };
+            reports.push(record);
+            if (reports.length > 500) reports.shift();
+
+            safeSend(ws, {
+              type: 'REPORT_ACK',
+              reportId: record.id,
+              verified: Boolean(evidence.verified),
+              category: cleanCategory,
+              actionTaken: evidence.verified ? 'RESTRICTED_24H' : 'QUEUED_FOR_REVIEW',
+              message: evidence.verified
+                ? `AI verified ${cleanCategory} — ID(${targetUserId}) restricted for 24 hours!`
+                : 'Report checked by AI — no confirmed abuse proof right now. Queued for review.',
+            });
+          } catch (repErr) {
+            console.error('[SUBMIT_REPORT] Async verification error:', repErr?.message || repErr);
+            safeSend(ws, {
+              type: 'REPORT_ACK',
+              reportId: `rep_err_${now}`,
+              verified: false,
+              actionTaken: 'QUEUED_FOR_REVIEW',
+              message: 'Report submitted for review.',
+            });
+          }
+        })();
         break;
       }
 
@@ -9584,6 +10138,11 @@ wss.on('connection', (ws, req) => {
         }
         if (voiceUid) {
           userLastMicSpokeAt.set(voiceUid, nowMs);
+          if (!isMusicOrControl && Number(msg.volume || 0) >= 3 && typeof msg.audioBase64 === 'string' && msg.audioBase64.length > 10) {
+            try {
+              recordUserVoiceFrame(voiceUid, Buffer.from(msg.audioBase64, 'base64'));
+            } catch (_) {}
+          }
         }
         const mutedSet = !isMusicControl ? room.mutedListeners : null;
         const raw = JSON.stringify(msg);

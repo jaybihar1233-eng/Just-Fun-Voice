@@ -173,17 +173,46 @@
         <div class="stat-card"><div class="stat-label">Live Voice Rooms</div><div class="stat-val" id="stRooms">0</div></div>
         <div class="stat-card"><div class="stat-label">API Gifts Count</div><div class="stat-val" id="stGifts">0</div></div>
         <div class="stat-card"><div class="stat-label">Banned IDs / Devices</div><div class="stat-val" id="stBanned">0 / 0</div></div>
+        <div class="stat-card"><div class="stat-label">24h Restricted IDs</div><div class="stat-val" id="stRestricted" style="color:#ffd166;">0</div></div>
         <div class="stat-card"><div class="stat-label">Unfollowed DM Limit</div><div class="stat-val" id="stDmLimit">5</div></div>
       </div>
 
       <!-- 1. USERS, ID BAN & DEVICE BAN -->
       <section class="panel" id="panel-users">
         <div class="card">
-          <h3>🚫 Quick Ban / Unban User ID or Hardware Phone Device</h3>
+          <h3>🔒 Manual 24-Hour ID Ban / Unban (Punishment Popup Mode)</h3>
+          <div style="font-size:12px; color:var(--muted); margin-bottom:10px;">
+            24h ID Ban lagane par user ko turant Punishment popup aayega — mic seat, room chat, photo aur personal DM 24 ghante tak band ho jayega. Unban karte hi turant unlock ho jayega!
+          </div>
+          <div class="form-grid">
+            <input id="restrictUserId" placeholder="8-Digit User ID (e.g. 12345678)" />
+            <select id="restrictReason">
+              <option value="Abuse" selected>Reason: Abuse</option>
+              <option value="Harassment">Reason: Harassment</option>
+              <option value="Hate Speech">Reason: Hate Speech</option>
+              <option value="Sexual Content">Reason: Sexual Content</option>
+              <option value="Threats">Reason: Threats</option>
+              <option value="Spam">Reason: Spam</option>
+            </select>
+            <select id="restrictHours">
+              <option value="24" selected>Duration: 24 Hours</option>
+              <option value="1">Duration: 1 Hour</option>
+              <option value="6">Duration: 6 Hours</option>
+              <option value="12">Duration: 12 Hours</option>
+              <option value="48">Duration: 48 Hours</option>
+              <option value="72">Duration: 72 Hours</option>
+            </select>
+            <button class="warn" onclick="manualRestrictUser(true)">🔒 24h ID Ban</button>
+            <button class="secondary" onclick="manualRestrictUser(false)">🔓 24h ID Unban</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>🚫 Quick Permanent Ban / Unban User ID or Hardware Phone Device</h3>
           <div class="form-grid">
             <input id="banUserId" placeholder="8-Digit User ID (e.g. 12345678)" />
             <input id="banReason" placeholder="Ban Reason (e.g. Fraud / Abuse)" value="Violated community rules" />
-            <button class="danger" onclick="banUser(true)">🚫 Ban User ID</button>
+            <button class="danger" onclick="banUser(true)">🚫 Perm Ban ID</button>
             <button class="secondary" onclick="banUser(false)">✅ Unban User ID</button>
           </div>
           <div class="form-grid">
@@ -1123,6 +1152,8 @@
         document.getElementById('stRooms').textContent = d.stats.liveRoomsCount;
         document.getElementById('stGifts').textContent = d.gifts.length;
         document.getElementById('stBanned').textContent = `${d.stats.bannedUsersCount} / ${d.stats.bannedDevicesCount}`;
+        const stRestrEl = document.getElementById('stRestricted');
+        if (stRestrEl) stRestrEl.textContent = String(d.stats.restrictedUsersCount || 0);
         document.getElementById('stDmLimit').textContent = d.rules.maxUnfollowedDmMessages;
 
         // Rules inputs
@@ -1350,15 +1381,20 @@
         ];
         document.getElementById('reportsTableBody').innerHTML = repRows.map(r => {
           const proofBadge = r.type === 'REPORT'
-            ? (r.proofStatus === 'VERIFIED_PROOF'
-              ? '<span class="badge ok">✅ VERIFIED PROOF (24H AUTO)</span>'
-              : (r.proofStatus === 'LIKELY_FAKE_MIC'
-                ? '<span class="badge">⚠️ LIKELY FAKE</span>'
-                : (r.status === 'DISMISSED' ? '<span class="badge">DISMISSED</span>' : '<span class="badge warn" style="background:#3d2f12;color:#ffd166;">🔍 NEEDS REVIEW</span>')))
+            ? (r.proofStatus === 'AI_VERIFIED_24H'
+              ? '<span class="badge ok">🤖 AI VERIFIED (24H BAN)</span>'
+              : (r.proofStatus === 'VERIFIED_PROOF'
+                ? '<span class="badge ok">✅ VERIFIED PROOF (24H BAN)</span>'
+                : (r.proofStatus === 'AI_CLEAN'
+                  ? '<span class="badge">🤖 AI CLEAN (NO BAN)</span>'
+                  : (r.proofStatus === 'LIKELY_FAKE_MIC'
+                    ? '<span class="badge">⚠️ LIKELY FAKE</span>'
+                    : (r.status === 'DISMISSED' ? '<span class="badge">DISMISSED</span>' : '<span class="badge warn" style="background:#3d2f12;color:#ffd166;">🔍 NEEDS REVIEW</span>')))))
             : '<span class="badge ok">FEEDBACK</span>';
           const actionsHtml = (r.type === 'REPORT' && r.targetUserId)
             ? `<div style="display:flex;gap:4px;flex-wrap:wrap;">
-                <button class="warn" style="padding:4px 7px;font-size:11px;" onclick="handleReportAction('${r.id}', 'RESTRICT_24H')">🔒 24h Lock</button>
+                <button class="warn" style="padding:4px 7px;font-size:11px;" onclick="handleReportAction('${r.id}', 'RESTRICT_24H')">🔒 24h Ban</button>
+                <button class="secondary" style="padding:4px 7px;font-size:11px;" onclick="quickToggleRestrict('${r.targetUserId}', false)">🔓 24h Unban</button>
                 <button class="secondary" style="padding:4px 7px;font-size:11px;" onclick="handleReportAction('${r.id}', 'DISMISS')">❌ Dismiss</button>
                 <button class="danger" style="padding:4px 7px;font-size:11px;" onclick="quickToggleBan('${r.targetUserId}', true)">🚫 Perm Ban</button>
               </div>`
@@ -1401,10 +1437,11 @@
       });
       uBody.innerHTML = list.map(u => {
         const isRestr = Boolean(u.isRestricted && Number(u.restrictedUntilMs || 0) > Date.now());
+        const restrLabel = u.restrictionReason || 'Abuse';
         const statusHtml = u.isBanned
-          ? '<span class="badge ban">BANNED</span>'
+          ? '<span class="badge ban">PERM BANNED</span>'
           : (isRestr
-            ? `<span class="badge warn" style="background:#3d2f12;color:#ffd166;">🔒 24H LOCK (${fmtRem24h(u.restrictedUntilMs)})</span>`
+            ? `<span class="badge warn" style="background:#3d2f12;color:#ffd166;">🔒 24H BAN • ${restrLabel} (${fmtRem24h(u.restrictedUntilMs)})</span>`
             : (u.isOnline ? '<span class="badge ok">ONLINE</span>' : '<span class="badge">OFFLINE</span>'));
         return `
           <tr>
@@ -1415,8 +1452,8 @@
             <td>🪙 ${(u.coins || 0).toLocaleString()} / 💎 ${(u.diamonds || 0).toLocaleString()}</td>
             <td style="font-size:11px; color:var(--muted); max-width:180px; word-break:break-all;">${(u.deviceKeys || []).join(', ') || '-'}</td>
             <td style="display:flex; gap:5px; flex-wrap:wrap;">
-              <button class="${isRestr ? 'secondary' : 'warn'}" style="padding:5px 8px; font-size:11px;" onclick="quickToggleRestrict('${u.userId}', ${!isRestr})">${isRestr ? '🔓 Unlock' : '🔒 24h Lock'}</button>
-              <button class="${u.isBanned ? 'secondary' : 'danger'}" style="padding:5px 8px; font-size:11px;" onclick="quickToggleBan('${u.userId}', ${!u.isBanned})">${u.isBanned ? 'Unban' : 'Ban'}</button>
+              <button class="${isRestr ? 'secondary' : 'warn'}" style="padding:5px 8px; font-size:11px;" onclick="quickToggleRestrict('${u.userId}', ${!isRestr})">${isRestr ? '🔓 24h Unban' : '🔒 24h Ban'}</button>
+              <button class="${u.isBanned ? 'secondary' : 'danger'}" style="padding:5px 8px; font-size:11px;" onclick="quickToggleBan('${u.userId}', ${!u.isBanned})">${u.isBanned ? 'Unban' : 'Perm Ban'}</button>
               <button style="padding:5px 8px; font-size:11px; background:#19cc9d; color:#062119;" onclick="prefillWallet('${u.userId}', 'ADD')">➕ Coins</button>
               <button class="danger" style="padding:5px 8px; font-size:11px;" onclick="prefillWallet('${u.userId}', 'DEDUCT')">➖ Coins</button>
               <button class="warn" style="padding:5px 8px; font-size:11px;" onclick="prefillWallet('${u.userId}', 'SET')">🎯 Set</button>
@@ -1503,15 +1540,34 @@
       await banUser(ban);
     }
 
+    async function manualRestrictUser(restrict) {
+      try {
+        const userId = (document.getElementById('restrictUserId')?.value || '').trim();
+        if (!userId) { showToast('Enter an 8-Digit User ID first!', true); return; }
+        const reason = (document.getElementById('restrictReason')?.value || 'Abuse').trim();
+        const hours = Math.max(1, Number(document.getElementById('restrictHours')?.value || 24));
+        await api('/api/admin/users/restrict', 'POST', {
+          userId,
+          restrict: Boolean(restrict),
+          hours,
+          reason: restrict ? reason : ''
+        });
+        showToast(restrict ? `ID(${userId}) restricted for ${hours}h (${reason})!` : `ID(${userId}) 24h restriction UNBANNED!`);
+        loadAll();
+      } catch (e) { showToast(e.message, true); }
+    }
+
     async function quickToggleRestrict(uid, restrict) {
       try {
+        const reason = (document.getElementById('restrictReason')?.value || 'Abuse').trim();
+        const hours = Math.max(1, Number(document.getElementById('restrictHours')?.value || 24));
         await api('/api/admin/users/restrict', 'POST', {
           userId: uid,
           restrict: Boolean(restrict),
-          hours: 24,
-          reason: restrict ? '24h Restricted by Admin (Greedy Baby & Room Listen Only)' : ''
+          hours,
+          reason: restrict ? reason : ''
         });
-        showToast(restrict ? `User ${uid} locked for 24h (Greedy Baby Only)!` : `User ${uid} UNLOCKED!`);
+        showToast(restrict ? `ID(${uid}) restricted for ${hours}h (${reason})!` : `ID(${uid}) 24h restriction UNBANNED!`);
         loadAll();
       } catch (e) { showToast(e.message, true); }
     }
