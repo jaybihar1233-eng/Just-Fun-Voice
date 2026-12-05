@@ -337,10 +337,7 @@ function serializeRoomDoc(roomId) {
           }))
         : [],
     },
-    messages: (room.messages || []).slice(-40).map((m) => ({
-      ...m,
-      avatarUri: m.avatarUri && String(m.avatarUri).startsWith('http') ? m.avatarUri : '',
-    })),
+    // Room chat & entry notifications are strictly ephemeral — never persisted to Firestore
     magicBall: stateRefs.serializeRoomMagicBall ? stateRefs.serializeRoomMagicBall(room) : null,
     updatedAtMs: Date.now(),
   };
@@ -679,7 +676,8 @@ function applyHydratedRoom(doc) {
       playlist: Array.isArray(doc.videoState.playlist) ? doc.videoState.playlist : [],
     };
   }
-  if (Array.isArray(doc.messages)) room.messages = doc.messages;
+  // Room chat is strictly ephemeral — always start with empty RAM list
+  room.messages = [];
   if (doc.contributions) {
     ['daily', 'weekly', 'monthly'].forEach((p) => {
       (doc.contributions[p] || []).forEach((entry) => {

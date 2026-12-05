@@ -657,8 +657,7 @@ function initMagicBallModule(ctx) {
       isSystem: true,
       createdAtMs: nowMs,
     };
-    room.messages.push(sysMsg);
-    if (room.messages.length > 200) room.messages = room.messages.slice(-200);
+    // Ephemeral pass-through broadcast only — never persist in room.messages
     broadcastToRoom(room, { type: 'NEW_MESSAGE', roomId: room.id, message: sysMsg });
 
     safeSend(ws, {

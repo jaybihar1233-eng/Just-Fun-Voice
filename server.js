@@ -203,14 +203,14 @@ const PUBLIC_BASE_URL = String(
 // HIGH-SCALE ENGINE CONFIG (Zero-Cost Concurrency, Backpressure & CDN Caching)
 // ============================================================================
 const SCALE_CONFIG = {
-  MAX_VOICE_BUFFERED_BYTES: Number(process.env.MAX_VOICE_BUFFERED_BYTES || 128 * 1024), // 128 KB
-  MAX_SOFT_BUFFERED_BYTES: Number(process.env.MAX_SOFT_BUFFERED_BYTES || 128 * 1024), // 128 KB
-  MAX_FATAL_BUFFERED_BYTES: Number(process.env.MAX_FATAL_BUFFERED_BYTES || 1024 * 1024), // 1 MB
+  MAX_VOICE_BUFFERED_BYTES: Number(process.env.MAX_VOICE_BUFFERED_BYTES || 256 * 1024), // 256 KB for global/4G links
+  MAX_SOFT_BUFFERED_BYTES: Number(process.env.MAX_SOFT_BUFFERED_BYTES || 192 * 1024), // 192 KB
+  MAX_FATAL_BUFFERED_BYTES: Number(process.env.MAX_FATAL_BUFFERED_BYTES || 2 * 1024 * 1024), // 2 MB
   MAX_ACTIVE_USERS_IN_SNAPSHOT: Number(process.env.MAX_ACTIVE_USERS_IN_SNAPSHOT || 60),
   MAX_ACTIVE_USER_IDS_IN_SNAPSHOT: Number(process.env.MAX_ACTIVE_USER_IDS_IN_SNAPSHOT || 200),
   MAX_LIVE_ROOMS_PUSH: Number(process.env.MAX_LIVE_ROOMS_PUSH || 80),
-  ROOM_COALESCE_THRESHOLD: Number(process.env.ROOM_COALESCE_THRESHOLD || 15),
-  ROOM_COALESCE_MS: Number(process.env.ROOM_COALESCE_MS || 65),
+  ROOM_COALESCE_THRESHOLD: Number(process.env.ROOM_COALESCE_THRESHOLD || 3),
+  ROOM_COALESCE_MS: Number(process.env.ROOM_COALESCE_MS || 55),
   WS_CONTROL_LIMIT_PER_SEC: Number(process.env.WS_CONTROL_LIMIT_PER_SEC || 50),
   WS_VOICE_LIMIT_PER_SEC: Number(process.env.WS_VOICE_LIMIT_PER_SEC || 200),
   MEDIA_BINARY_CACHE_MAX: Number(process.env.MEDIA_BINARY_CACHE_MAX || 250),
@@ -3617,7 +3617,8 @@ function buildRoomSnapshot(room) {
       bannedChatUserIds: room.bannedChatUserIds,
       bannedUsers: room.bannedUsers,
       seats: enrichedSeats,
-      messages: room.messages.slice(-60),
+      // Strictly ephemeral chat: new joiners always start with an empty chat feed (zero server history)
+      messages: [],
       rocketState: buildRocketStatePayload(room),
       videoState: pruneAndFormatRoomVideoState(room),
       carromState: formatRoomCarromState(room),
@@ -6646,13 +6647,13 @@ const globalRocketBroadcast = globalRocketBroadcastModule
     })
   : null;
 
-// Server-side WebSocket heartbeat to detect dead connections cleanly without kicking slow 4G/5G phones
+// Server-side WebSocket heartbeat to detect dead connections cleanly without kicking slow/international 4G/5G phones
 const pingInterval = setInterval(() => {
   for (const ws of wss.clients) {
     const meta = clientMeta.get(ws);
     if (!meta) continue;
     meta.missedPings = (meta.missedPings || 0) + 1;
-    if (meta.missedPings >= 3) {
+    if (meta.missedPings >= 4) {
       ws.terminate();
       continue;
     }
@@ -6674,8 +6675,8 @@ const memoryHygieneInterval = setInterval(() => {
     if (!s || s.readyState !== WebSocket.OPEN) homeSubscribers.delete(s);
   }
   for (const room of rooms.values()) {
-    if (Array.isArray(room.messages) && room.messages.length > 120) {
-      room.messages = room.messages.slice(-80);
+    if (Array.isArray(room.messages) && room.messages.length > 0) {
+      room.messages = [];
     }
     for (const [uid, clientWs] of room.activeClients.entries()) {
       if (!clientWs || clientWs.readyState !== WebSocket.OPEN) {
@@ -6694,6 +6695,11 @@ wss.on('close', () => {
 });
 
 wss.on('connection', (ws, req) => {
+  // Disable Nagle's algorithm & enable TCP keepalive so 20ms international voice packets flush immediately
+  try {
+    req?.socket?.setNoDelay?.(true);
+    req?.socket?.setKeepAlive?.(true, 15000);
+  } catch (_) {}
   const forwarded = String(req?.headers?.['x-forwarded-for'] || '').split(',')[0].trim();
   const clientIp = forwarded || String(req?.socket?.remoteAddress || '').replace('::ffff:', '').trim();
   const meta = {
@@ -8080,8 +8086,7 @@ wss.on('connection', (ws, req) => {
                   isSystem: true,
                   createdAtMs: launchedAtMs,
                 };
-                room.messages.push(sysMsg);
-                if (room.messages.length > 80) room.messages = room.messages.slice(-60);
+                // Ephemeral pass-through broadcast only — never store in server RAM or Firestore
                 broadcastToRoom(room, { type: 'NEW_MESSAGE', roomId: room.id, message: sysMsg });
 
                 if (lvl < 3) {
@@ -8434,7 +8439,7 @@ wss.on('connection', (ws, req) => {
         });
 
         room.updatedAt = Date.now();
-        broadcastToRoom(room, buildRoomSnapshot(room));
+        scheduleRoomSnapshotBroadcast(room);
         magicBallManager?.onSeatsUpdated(room);
         break;
       }
@@ -8603,7 +8608,7 @@ wss.on('connection', (ws, req) => {
 
         room.updatedAt = Date.now();
         firestoreStore.markRoomDirty(room.id);
-        broadcastToRoom(room, buildRoomSnapshot(room));
+        scheduleRoomSnapshotBroadcast(room);
         if (
           liveClientsOrSeatsModified ||
           fields.title !== undefined ||
@@ -8663,19 +8668,7 @@ wss.on('connection', (ws, req) => {
           senderAvatarUri: resolvedAvatar,
           createdAtMs: message.createdAtMs || Date.now(),
         };
-        if (
-          chatItem.replaceKey &&
-          room.messages.length > 0 &&
-          room.messages[room.messages.length - 1].replaceKey === chatItem.replaceKey
-        ) {
-          room.messages[room.messages.length - 1] = chatItem;
-        } else {
-          room.messages.push(chatItem);
-        }
-        if (room.messages.length > 200) {
-          room.messages = room.messages.slice(-200);
-        }
-        firestoreStore.markRoomDirty(room.id);
+        // Strictly ephemeral pass-through: broadcast ONLY to currently connected room clients and discard immediately (zero RAM/DB storage)
         broadcastToRoom(room, {
           type: 'NEW_MESSAGE',
           roomId,
@@ -8698,8 +8691,12 @@ wss.on('connection', (ws, req) => {
         if (!isHostOrAdmin) break;
         room.chatClearedAt = clearedAtMs || Date.now();
         room.messages = [];
-        firestoreStore.markRoomDirty(room.id);
-        broadcastToRoom(room, buildRoomSnapshot(room));
+        broadcastToRoom(room, {
+          type: 'ROOM_CHAT_CLEARED',
+          roomId,
+          clearedAtMs: room.chatClearedAt,
+        });
+        scheduleRoomSnapshotBroadcast(room);
         break;
       }
 
@@ -10600,10 +10597,12 @@ wss.on('connection', (ws, req) => {
       if (pendingDisconnectTimers.has(timerKey)) {
         clearTimeout(pendingDisconnectTimers.get(timerKey));
       }
+      // 12s grace window for unintentional socket drops (WiFi<->4G/5G handoff, international jitter)
+      // prevents seated on-board IDs from blinking/vanishing while explicit LEAVE_ROOM stays instant (0ms).
       const t = setTimeout(() => {
         pendingDisconnectTimers.delete(timerKey);
         removeUserFromRoom(ws, targetRoomId, targetUserId);
-      }, 2500);
+      }, 12000);
       pendingDisconnectTimers.set(timerKey, t);
     }
   };
