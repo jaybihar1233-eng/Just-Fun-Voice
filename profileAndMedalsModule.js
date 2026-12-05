@@ -184,9 +184,6 @@ function initProfileAndMedalsModule(ctx) {
 
       if (newStars >= 1) {
         unlockedSet.add(medal.id);
-        if (!equippedList.includes(medal.id) && equippedList.length < 10) {
-          equippedList.push(medal.id);
-        }
       }
 
       if (newStars > prevStars) {
@@ -262,7 +259,6 @@ function initProfileAndMedalsModule(ctx) {
         rChanged = true;
         if (newStars >= 1) {
           rUnlocked.add(medal.id);
-          if (!rEquipped.includes(medal.id) && rEquipped.length < 10) rEquipped.push(medal.id);
         }
         if (newStars > prevStars) {
           rUpgrades.push({ medalName: medal.name, stars: newStars });
@@ -313,7 +309,8 @@ function initProfileAndMedalsModule(ctx) {
       for (const mid of rawEquipped) {
         const cleanId = String(mid || '').trim();
         if (!cleanId || sanitized.includes(cleanId)) continue;
-        if (unlockedSet.has(cleanId) || cleanId.startsWith('m_') || cleanId.startsWith('g_') || cleanId.startsWith('ach_') || cleanId.startsWith('act_')) {
+        const catalogMedal = DYNAMIC_MEDALS_CATALOG.get(cleanId);
+        if (catalogMedal && catalogMedal.active !== false && unlockedSet.has(cleanId)) {
           sanitized.push(cleanId);
         }
         if (sanitized.length >= 10) break;
@@ -380,19 +377,8 @@ function initProfileAndMedalsModule(ctx) {
       });
     }
 
-    // 2. Check if user is already photo-banned due to 3 NSFW strikes
+    // 2. Record violation if client AI / scanner flagged THIS image as NSFW/Harmful
     const existingStrikes = Number(userSafetyStrikes.get(userId) || 0);
-    if (userId && existingStrikes >= 3) {
-      return res.status(403).json({
-        ok: false,
-        isSafe: false,
-        strikes: existingStrikes,
-        reason: 'PHOTO_UPLOAD_LOCKED_3_STRIKES',
-        message: '3 baar harmful/sexual photo try karne par aapka photo upload block kar diya gaya hai.',
-      });
-    }
-
-    // 3. Record strike if client heuristic / Gemini flagged image as NSFW/Harmful
     if (clientDetectedUnsafe) {
       const nextStrikes = existingStrikes + 1;
       if (userId) {
@@ -400,11 +386,6 @@ function initProfileAndMedalsModule(ctx) {
         const u = users.get(userId);
         if (u) {
           u.safetyStrikes = nextStrikes;
-          if (nextStrikes >= 3) {
-            u.avatarUri = '';
-            u.bgUrl = '';
-            u.photos = [];
-          }
           users.set(userId, u);
           firestoreStore.markUserDirty(userId);
         }
@@ -419,6 +400,7 @@ function initProfileAndMedalsModule(ctx) {
       });
     }
 
+    // 3. Verified safe image — always allow clean photos (never block a valid DP due to old rejected photos)
     return res.json({
       ok: true,
       isSafe: true,
@@ -468,30 +450,35 @@ function initProfileAndMedalsModule(ctx) {
         });
       }
 
-      // Check 3-strike lock
-      const strikes = Number(userSafetyStrikes.get(userId) || 0);
-      if (strikes >= 3) {
-        return res.status(403).json({
-          error: '3 safety violations ke kaaran photo upload locked hai.',
-          reason: 'PHOTO_UPLOAD_LOCKED_3_STRIKES',
-        });
-      }
-
+      // Verified safe non-GIF images are always allowed to upload
+      const safeUserId = userId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64) || 'user';
       let finalUrl = dataUrlOrBase64;
       if (!dataUrlOrBase64.startsWith('http://') && !dataUrlOrBase64.startsWith('https://')) {
-        const normalizedDataUri = dataUrlOrBase64.startsWith('data:')
-          ? dataUrlOrBase64
-          : `data:image/jpeg;base64,${dataUrlOrBase64}`;
-        if (firestoreStore && typeof firestoreStore.isCloudinaryConfigured === 'function' && firestoreStore.isCloudinaryConfigured()) {
-          const uploaded = await firestoreStore.uploadMediaToCloudinary(normalizedDataUri, {
-            folder: `justfun/profiles/${userId}`,
-            resourceType: 'image',
+        let uploadMime = 'image/jpeg';
+        let rawB64 = dataUrlOrBase64;
+        const dataMatch = dataUrlOrBase64.match(/^data:([a-zA-Z0-9.+/-]+);base64,(.+)$/s);
+        if (dataMatch) {
+          uploadMime = dataMatch[1].toLowerCase();
+          rawB64 = dataMatch[2].trim();
+        } else if (rawB64.startsWith('base64://')) {
+          rawB64 = rawB64.slice('base64://'.length).trim();
+        }
+        const normalizedDataUri = `data:${uploadMime};base64,${rawB64}`;
+        const imgBuffer = Buffer.from(rawB64, 'base64');
+        if (
+          imgBuffer.length > 0 &&
+          firestoreStore &&
+          typeof firestoreStore.isCloudinaryConfigured === 'function' &&
+          firestoreStore.isCloudinaryConfigured()
+        ) {
+          const uploaded = await firestoreStore.uploadMediaToCloudinary({
+            buffer: imgBuffer,
+            kind: 'icon',
+            contentType: uploadMime,
+            folder: `justfun/profiles/${safeUserId}`,
           });
-          if (uploaded && uploaded.url) {
-            finalUrl = uploaded.url;
-          } else {
-            finalUrl = normalizedDataUri;
-          }
+          const cloudUrl = uploaded && (uploaded.downloadUrl || uploaded.url);
+          finalUrl = cloudUrl || normalizedDataUri;
         } else {
           finalUrl = normalizedDataUri;
         }

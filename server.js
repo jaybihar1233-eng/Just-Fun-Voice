@@ -338,7 +338,7 @@ function sendWithBackpressure(ws, serializedPayload, priority = 'normal') {
 
 const app = express();
 app.use(cors());
-app.use(express.json({ limit: '2mb' }));
+app.use(express.json({ limit: '6mb' }));
 
 // ============================================================================
 // HIGH-SCALE IN-MEMORY STATE (O(1) lookup, supports 10,000+ rooms concurrently)
@@ -6403,6 +6403,218 @@ app.post('/api/admin/users/medal-level', requireAdminAuth, (req, res) => {
   res.json({ ok: true, profile: prof });
 });
 
+// ============================================================================
+// STRICT FAIL-CLOSED GEMINI 2.5 FLASH VISION MODERATION (POST /api/verify-image)
+// ============================================================================
+const verifyImageRateLimiter = new Map(); // key -> { count, windowStartMs }
+const VERIFY_IMAGE_ALLOWED_MIMES = new Set(['image/jpeg', 'image/jpg', 'image/png', 'image/webp']);
+const VERIFY_IMAGE_PROMPT =
+  'Check this image for any nudity, private body parts, sexual content, blood, gore, self-harm, or graphic violence. Reply ONLY with SAFE or UNSAFE.';
+
+function hasSafeImageMagicBytes(buf) {
+  if (!buf || buf.length < 12) return false;
+  // Block GIF87a / GIF89a explicitly
+  if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x38) return false;
+  const isJpeg = buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+  const isPng =
+    buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47 &&
+    buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a;
+  const isWebp =
+    buf[0] === 0x52 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x46 &&
+    buf[8] === 0x57 && buf[9] === 0x45 && buf[10] === 0x42 && buf[11] === 0x50;
+  return isJpeg || isPng || isWebp;
+}
+
+app.post('/api/verify-image', express.json({ limit: '6mb' }), async (req, res) => {
+  try {
+    // 1. Per-IP / per-user sliding window rate limit (prevents quota abuse)
+    const nowMs = Date.now();
+    const rawIp = String(req.headers['x-forwarded-for'] || req.socket?.remoteAddress || 'unknown')
+      .split(',')[0]
+      .trim();
+    const userId = String(req.body?.userId || '').trim().slice(0, 64);
+    const rateKey = userId ? `u:${userId}` : `ip:${rawIp}`;
+    const rateEntry = verifyImageRateLimiter.get(rateKey);
+    if (!rateEntry || nowMs - rateEntry.windowStartMs > 60_000) {
+      verifyImageRateLimiter.set(rateKey, { count: 1, windowStartMs: nowMs });
+    } else {
+      rateEntry.count += 1;
+      if (rateEntry.count > 20) {
+        return res.status(429).json({
+          approved: false,
+          verdict: 'UNSAFE',
+          reason: 'Too many verification requests. Please wait a moment and try again.',
+        });
+      }
+    }
+    if (verifyImageRateLimiter.size > 5000) {
+      for (const [k, v] of verifyImageRateLimiter.entries()) {
+        if (nowMs - v.windowStartMs > 60_000) verifyImageRateLimiter.delete(k);
+      }
+    }
+
+    // 2. Extract and strictly validate image payload (fail-closed)
+    const rawImage = String(
+      req.body?.base64Data || req.body?.imageBase64 || req.body?.image || ''
+    ).trim();
+    if (!rawImage) {
+      return res.status(400).json({
+        approved: false,
+        verdict: 'UNSAFE',
+        reason: 'Missing image data.',
+      });
+    }
+
+    let mimeType = String(req.body?.mimeType || 'image/jpeg').trim().toLowerCase();
+    let cleanBase64 = rawImage;
+    const dataUriMatch = rawImage.match(/^data:([a-zA-Z0-9.+/-]+);base64,(.+)$/s);
+    if (dataUriMatch) {
+      mimeType = dataUriMatch[1].toLowerCase();
+      cleanBase64 = dataUriMatch[2].trim();
+    } else if (cleanBase64.startsWith('base64://')) {
+      cleanBase64 = cleanBase64.slice('base64://'.length).trim();
+    }
+    if (mimeType === 'image/jpg') mimeType = 'image/jpeg';
+
+    if (!VERIFY_IMAGE_ALLOWED_MIMES.has(mimeType)) {
+      return res.status(400).json({
+        approved: false,
+        verdict: 'UNSAFE',
+        reason: 'Only JPG, PNG, or WebP images are allowed.',
+      });
+    }
+
+    const decodedBuf = Buffer.from(cleanBase64, 'base64');
+    if (!decodedBuf.length || decodedBuf.length > 4 * 1024 * 1024 || !hasSafeImageMagicBytes(decodedBuf)) {
+      return res.status(400).json({
+        approved: false,
+        verdict: 'UNSAFE',
+        reason: 'Invalid or unsupported image file.',
+      });
+    }
+
+    // 3. Require server-side GEMINI_API_KEY (fail-closed if unconfigured)
+    const geminiApiKey = String(process.env.GEMINI_API_KEY || '').trim();
+    if (!geminiApiKey) {
+      console.error('[VerifyImage] GEMINI_API_KEY is not configured on the server — failing closed.');
+      return res.status(503).json({
+        approved: false,
+        verdict: 'UNSAFE',
+        reason: 'Image moderation service unavailable.',
+      });
+    }
+
+    // 4. Call gemini-2.5-flash with strict fail-closed moderation prompt
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 20_000);
+    let geminiResp;
+    let geminiJson;
+    try {
+      geminiResp = await fetch(
+        'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': geminiApiKey,
+          },
+          body: JSON.stringify({
+            contents: [
+              {
+                role: 'user',
+                parts: [
+                  { text: VERIFY_IMAGE_PROMPT },
+                  {
+                    inline_data: {
+                      mime_type: mimeType,
+                      data: cleanBase64,
+                    },
+                  },
+                ],
+              },
+            ],
+            generationConfig: {
+              temperature: 0,
+              maxOutputTokens: 32,
+              thinkingConfig: {
+                thinkingBudget: 0,
+              },
+            },
+          }),
+          signal: controller.signal,
+        }
+      );
+      geminiJson = await geminiResp.json().catch(() => null);
+    } finally {
+      clearTimeout(timeoutId);
+    }
+
+    if (!geminiResp || !geminiResp.ok || !geminiJson) {
+      console.warn('[VerifyImage] Gemini API non-OK response:', geminiResp?.status);
+      return res.json({
+        approved: false,
+        verdict: 'UNSAFE',
+        reason: 'Image could not be verified as safe.',
+      });
+    }
+
+    // Any safety block at prompt or candidate level -> strictly UNSAFE (fail-closed)
+    if (geminiJson?.promptFeedback?.blockReason) {
+      return res.json({
+        approved: false,
+        verdict: 'UNSAFE',
+        reason: 'Image blocked by safety policy.',
+      });
+    }
+
+    const firstCandidate = Array.isArray(geminiJson.candidates) ? geminiJson.candidates[0] : null;
+    const finishReason = String(firstCandidate?.finishReason || '').toUpperCase();
+    if (
+      !firstCandidate ||
+      finishReason === 'SAFETY' ||
+      finishReason === 'PROHIBITED_CONTENT' ||
+      finishReason === 'IMAGE_SAFETY' ||
+      finishReason === 'BLOCKLIST' ||
+      finishReason === 'RECITATION'
+    ) {
+      return res.json({
+        approved: false,
+        verdict: 'UNSAFE',
+        reason: 'Image blocked by safety policy.',
+      });
+    }
+
+    const rawText = (firstCandidate?.content?.parts || [])
+      .map((p) => (typeof p?.text === 'string' ? p.text : ''))
+      .join(' ')
+      .trim();
+    const normalizedVerdict = rawText
+      .toUpperCase()
+      .replace(/[^A-Z]/g, '');
+
+    // STRICT FAIL-CLOSED: Approve ONLY if the model explicitly replies "SAFE"
+    if (normalizedVerdict === 'SAFE') {
+      return res.json({
+        approved: true,
+        verdict: 'SAFE',
+      });
+    }
+
+    return res.json({
+      approved: false,
+      verdict: 'UNSAFE',
+      reason: 'Image rejected by safety moderation.',
+    });
+  } catch (err) {
+    console.error('[VerifyImage] Error verifying image (failing closed):', err?.message || err);
+    return res.json({
+      approved: false,
+      verdict: 'UNSAFE',
+      reason: 'Image verification failed. Please try again.',
+    });
+  }
+});
+
 const profileAndMedals = profileAndMedalsModule
   ? profileAndMedalsModule.initProfileAndMedalsModule({
       app,
@@ -8878,7 +9090,14 @@ wss.on('connection', (ws, req) => {
               }
             }
           }
-        } else if (action === 'PLAY_PAUSE') {
+        }
+
+        let shouldMarkFirestoreDirty = true;
+        let shouldBroadcast = true;
+        let excludeActorFromBroadcast = false;
+
+        if (action === 'PLAY_PAUSE') {
+          shouldMarkFirestoreDirty = false;
           if (vs.currentVideoId) {
             const currentPos =
               typeof msg.positionSec === 'number' && msg.positionSec >= 0
@@ -8887,14 +9106,37 @@ wss.on('connection', (ws, req) => {
             vs.positionSec = Math.max(0, currentPos);
             vs.isPlaying = Boolean(msg.isPlaying);
             vs.updatedAtServerMs = nowMs;
+            if (msg.optimistic === true) {
+              excludeActorFromBroadcast = true;
+            }
+          } else {
+            shouldBroadcast = false;
           }
         } else if (action === 'SEEK') {
+          shouldMarkFirestoreDirty = false;
           if (vs.currentVideoId) {
-            vs.positionSec = Math.max(0, Number(msg.positionSec || 0));
-            if (typeof msg.isPlaying === 'boolean') {
-              vs.isPlaying = msg.isPlaying;
+            const nextPos = Math.max(0, Number(msg.positionSec || 0));
+            const clampedPos =
+              vs.currentDurationSec > 0 ? Math.min(nextPos, vs.currentDurationSec) : nextPos;
+            const prevLivePos = computeCurrentLivePos();
+            const lastSeekMs = Number(room._ytLastSeekMs || 0);
+            const isTinyDuplicateSeek =
+              nowMs - lastSeekMs < 240 && Math.abs(clampedPos - prevLivePos) < 0.75;
+            if (isTinyDuplicateSeek && typeof msg.isPlaying !== 'boolean') {
+              shouldBroadcast = false;
+            } else {
+              room._ytLastSeekMs = nowMs;
+              vs.positionSec = clampedPos;
+              if (typeof msg.isPlaying === 'boolean') {
+                vs.isPlaying = msg.isPlaying;
+              }
+              vs.updatedAtServerMs = nowMs;
+              if (msg.optimistic === true) {
+                excludeActorFromBroadcast = true;
+              }
             }
-            vs.updatedAtServerMs = nowMs;
+          } else {
+            shouldBroadcast = false;
           }
         } else if (action === 'NEXT_VIDEO' || action === 'VIDEO_ENDED') {
           if (
@@ -8918,41 +9160,60 @@ wss.on('connection', (ws, req) => {
           const videoId = String(msg.videoId || '').trim();
           const durSec = Math.max(0, Math.floor(Number(msg.durationSec || 0)));
           const title = String(msg.title || '').trim().slice(0, 180);
+          let metaChanged = false;
           if (videoId) {
             if (vs.currentVideoId === videoId) {
-              if (durSec > 0) {
+              if (durSec > 0 && vs.currentDurationSec !== durSec) {
                 vs.currentDurationSec = durSec;
                 vs.currentDurationText = formatYoutubeDurationText(durSec);
+                metaChanged = true;
               }
-              if (title && (!vs.currentTitle || vs.currentTitle === 'YouTube Video')) {
+              if (title && (!vs.currentTitle || vs.currentTitle === 'YouTube Video') && vs.currentTitle !== title) {
                 vs.currentTitle = title;
+                metaChanged = true;
               }
             }
             for (const item of vs.playlist || []) {
               if (item && item.videoId === videoId) {
-                if (durSec > 0) {
+                if (durSec > 0 && item.durationSec !== durSec) {
                   item.durationSec = durSec;
                   item.durationText = formatYoutubeDurationText(durSec);
+                  metaChanged = true;
                 }
-                if (title && (!item.title || item.title === 'YouTube Video')) {
+                if (title && (!item.title || item.title === 'YouTube Video') && item.title !== title) {
                   item.title = title;
+                  metaChanged = true;
                 }
               }
             }
           }
+          if (!metaChanged) {
+            // Already up-to-date: skip Firestore write & room broadcast completely (zero load!)
+            break;
+          }
         }
 
-        room.updatedAt = nowMs;
-        firestoreStore.markRoomDirty(room.id);
+        if (!shouldBroadcast) {
+          break;
+        }
+
+        if (shouldMarkFirestoreDirty) {
+          room.updatedAt = nowMs;
+          firestoreStore.markRoomDirty(room.id);
+        }
         const formattedVideoState = pruneAndFormatRoomVideoState(room, nowMs);
-        broadcastToRoom(room, {
-          type: 'ROOM_VIDEO_STATE',
-          roomId: room.id,
-          videoState: formattedVideoState,
-          action,
-          actorId,
-          serverNowMs: nowMs,
-        });
+        broadcastToRoom(
+          room,
+          {
+            type: 'ROOM_VIDEO_STATE',
+            roomId: room.id,
+            videoState: formattedVideoState,
+            action,
+            actorId,
+            serverNowMs: nowMs,
+          },
+          excludeActorFromBroadcast ? actorId : null
+        );
         break;
       }
 
