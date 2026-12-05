@@ -148,7 +148,7 @@
   <header>
     <div class="brand">⚡ JustFun Master Admin Panel (Real-Time API)</div>
     <div class="auth-bar">
-      <input type="text" id="adminServerUrl" placeholder="Backend Server URL" value="http://130.210.107.59:8080" style="min-width:240px;" />
+      <input type="text" id="adminServerUrl" placeholder="Backend Server URL" value="https://justfun1233.duckdns.org" style="min-width:240px;" />
       <input type="password" id="adminKey" placeholder="Admin Secret Key" value="justfun-admin-2026" />
       <button onclick="loadAll()">🔄 Sync Live State</button>
     </div>
@@ -994,7 +994,7 @@
     function getServerBaseUrl() {
       const el = document.getElementById('adminServerUrl');
       const raw = el ? el.value.trim().replace(/\/+$/, '') : '';
-      return raw || 'http://130.210.107.59:8080';
+      return raw || 'https://justfun1233.duckdns.org';
     }
 
     function getSecret() {

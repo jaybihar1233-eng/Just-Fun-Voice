@@ -227,7 +227,7 @@ const PORT = process.env.PORT || 8080;
 const PUBLIC_BASE_URL = String(
   process.env.PUBLIC_BASE_URL ||
     process.env.RENDER_EXTERNAL_URL ||
-    'http://130.210.111.85:8080'
+    'https://justfun1233.duckdns.org'
 )
   .trim()
   .replace(/\/+$/, '');
